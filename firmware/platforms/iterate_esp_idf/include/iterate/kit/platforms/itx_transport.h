@@ -282,11 +282,6 @@ struct iterate_kit_itx_transport {
    */
   /* Authorization (a 160-byte token and its line) plus the three forensics lines. */
   char websocket_headers[384];
-  uint8_t websocket_receive_storage[
-      ITERATE_KIT_ESP_IDF_CONTROL_MESSAGE_CAPACITY];
-  uint8_t websocket_transmit_storage[
-      ITERATE_KIT_WEBSOCKET_CLIENT_FRAME_BYTES(
-          ITERATE_KIT_ESP_IDF_CONTROL_MESSAGE_CAPACITY)];
   struct iterate_kit_websocket_client websocket;
   struct iterate_kit_esp_tls_stream stream;
   /*

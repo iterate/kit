@@ -16,12 +16,30 @@ enum {
   ITERATE_KIT_VOICE_TOKEN_CAPACITY = 1024,
   ITERATE_KIT_VOICE_OUTPUT_CAPACITY = 128,
 
-  /* Reserve outbox space so microphone traffic cannot starve RPC replies. */
+  /*
+   * THE CONTROL RINGS, SIZED FOR CONTROL TRAFFIC ALONE: 512 KiB of PSRAM.
+   *
+   * They were 64 slots each, 1.5 MiB, sized for base64 PCM16 in both
+   * directions. Audio is WebRTC Opus now, so what rides this socket is the
+   * mount, the heartbeat, call signalling and capability calls.
+   *
+   * A slot holds one whole Cap'n Web message, so its capacity is the largest
+   * message: a camera chunk out and a screen chunk in are about 6 KiB, an SDP
+   * at most 8 KiB. The capacities are unchanged.
+   *
+   * The slot counts differ because the rings fail differently. A full inbox
+   * only stops the network task reading, and TCP backpressure does the rest,
+   * so 16 slots is twice one network pass (NETWORK_RECEIVE_BURST). A full
+   * outbox ENDS THE SESSION, so it keeps one slot for each inbound call that
+   * can be answered at once (PENDING_CALL_CAPACITY) and as many again for what
+   * the loop itself sends; the assertion below holds that.
+   */
   ITERATE_KIT_VOICE_CONTROL_INBOX_SLOT_CAPACITY = 16384,
   ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOT_CAPACITY = 8192,
-  ITERATE_KIT_VOICE_CONTROL_INBOX_SLOTS = 64,
-  ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOTS = 64,
-  ITERATE_KIT_VOICE_MIC_OUTBOX_RESERVE = 40,
+  ITERATE_KIT_VOICE_CONTROL_INBOX_SLOTS = 16,
+  ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOTS = 32,
+  /* Reserve outbox space so microphone traffic cannot starve RPC replies. */
+  ITERATE_KIT_VOICE_MIC_OUTBOX_RESERVE = 20,
 
   /* Capture grain; GPT-Live itself accepts arbitrary even PCM byte lengths. */
   ITERATE_KIT_VOICE_FRAME_MS = 20,
@@ -107,6 +125,14 @@ enum {
   ITERATE_KIT_VOICE_REMOUNT_RETRY_MAX_MS = 30000,
 
 };
+
+#ifndef __cplusplus
+_Static_assert(
+    ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOTS >=
+        2 * ITERATE_KIT_VOICE_PENDING_CALL_CAPACITY,
+    "a full outbox ends the session: keep a slot for every inbound call that "
+    "can be answered at once, and as many again for the loop's own messages");
+#endif
 
 /* A clock reset cannot manufacture elapsed time. */
 static inline uint64_t iterate_kit_voice_elapsed_ms(

@@ -96,7 +96,7 @@ iterate_kit_add_core_test(
 # THE PLAYOUT STEP, against a ring that is an array and a sink that counts:
 # every branch, asserted once.
 iterate_kit_add_core_test(iterate-kit-voice-playout-test voice_playout_test.c)
-iterate_kit_add_core_test(iterate-kit-voice-stream-test voice_stream_test.c)
+iterate_kit_add_core_test(iterate-kit-call-signal-test call_signal_test.c)
 iterate_kit_add_core_test(
   iterate-kit-websocket-frame-writer-test websocket_frame_writer_test.c)
 iterate_kit_add_core_test(
@@ -126,36 +126,13 @@ target_link_libraries(iterate-kit-esp-idf-fakes PUBLIC
 target_compile_features(iterate-kit-esp-idf-fakes PUBLIC c_std_11)
 target_compile_options(iterate-kit-esp-idf-fakes PRIVATE -Wall -Wextra -Werror)
 
-# THE SHARED LOOP, ON A LAPTOP. Every board runs components/voice, so the
-# mapping from a press to an intent is tested here rather than on a flash.
-# The ESP-IDF it links is the host one (platforms/host/esp_idf), clock pinned.
-iterate_kit_add_test(
-  iterate-kit-voice-loop-intent-test voice_loop_intent_test.c
-  STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes)
-
-# THE SAME LOOP, DRIVEN FROM THE AUDIO SIDE. A separate executable rather than
-# more scenarios in the file above, because the loop is a PROGRAM: its state is
-# one file-static and it brings itself up once, so a board that takes turns
-# differently is a different process. `on_control` is reachable only by
-# delivering a speaker-frame batch, which is why the bug in it was in no host build.
-iterate_kit_add_test(
-  iterate-kit-voice-loop-answer-clock-test voice_loop_answer_clock_test.c
-  STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes)
-
 # A board that never connects, because the server refuses its key.
 iterate_kit_add_test(
   iterate-kit-voice-loop-credential-test voice_loop_credential_test.c
   STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes)
 
-# A plugged-in board narrating its connection, heard through its clip player.
-iterate_kit_add_test(
-  iterate-kit-voice-loop-status-voice-test voice_loop_status_voice_test.c
-  STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes)
-
-iterate_kit_add_test(iterate-kit-tinyvoice-test tinyvoice_test.c
-  LINK iterate-kit-tinyvoice)
 iterate_kit_add_test(iterate-kit-announcer-test announcer_test.c
-  LINK iterate-kit-core iterate-kit-tinyvoice)
+  LINK iterate-kit-core)
 iterate_kit_add_test(iterate-kit-audio-interfaces-test audio_interfaces_test.c
   LINK iterate-kit-audio)
 

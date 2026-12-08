@@ -14,7 +14,6 @@ import {
   SelectValue,
 } from "#/components/ui/select.tsx";
 import { LogOutIcon, UsbIcon } from "lucide-react";
-import { ensureVoiceAgent } from "@iterate-com/voice/install";
 import { SetupWizard, type SetupInput } from "../../components/setup-wizard.tsx";
 import {
   horizontalFieldClassName,
@@ -92,10 +91,6 @@ function KitPage() {
   const preparing = useMutation({
     mutationFn: async (input: ProjectSetupInput) => {
       try {
-        using itx = await api.projects.get(input.project.id);
-        const voice = await ensureVoiceAgent(itx, input.openaiKey);
-        if (voice === "needs-openai-key")
-          throw new Error(`${input.project.slug} needs an OpenAI API key. Close this and add one.`);
         const { token } = await api.grants.mint({
           name: `Kit ${device.name} ${new Date().toISOString().slice(0, 10)}`,
           projects: [input.project.id],

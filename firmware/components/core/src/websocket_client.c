@@ -1,7 +1,7 @@
 #include "iterate/kit/websocket_client.h"
 
 #include "iterate/kit/atomic.h"
-#include "iterate/kit/voice_stream.h"
+#include "iterate/kit/base64.h"
 
 #include <ctype.h>
 #include <errno.h>

@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "esp_app_desc.h"
+#include "esp_attr.h"
 #include "esp_cpu.h"
 #include "esp_mac.h"
 #include "esp_task_wdt.h"
@@ -621,15 +622,33 @@ static bool service_websocket_control(
  * already reserved and the remaining fragments must be consumed to keep the
  * JSON contiguous. `write_acquired` is exactly that flag.
  */
+/* Keep the two 8 KiB WebSocket frame scratch buffers in PSRAM (frees ~16.4 KB
+ * of scarce internal SRAM on every ESP32-S3 board for TLS/DTLS-SRTP/Wi-Fi). */
+static EXT_RAM_BSS_ATTR uint8_t websocket_receive_storage_psram[
+    ITERATE_KIT_ESP_IDF_CONTROL_MESSAGE_CAPACITY];
+static EXT_RAM_BSS_ATTR uint8_t websocket_transmit_storage_psram[
+    ITERATE_KIT_WEBSOCKET_CLIENT_FRAME_BYTES(
+        ITERATE_KIT_ESP_IDF_CONTROL_MESSAGE_CAPACITY)];
+
 static bool inbox_has_room(
     struct iterate_kit_itx_transport *transport) {
   struct iterate_kit_spsc_ring_metrics metrics;
+  struct iterate_kit_spsc_ring_metrics outbox_metrics;
   if (transport->control_inbox.write_acquired) {
     return true; /* mid-message: the slot is already ours */
   }
   iterate_kit_spsc_ring_metrics(transport->options.control_inbox, &metrics);
-  return metrics.current_slots <
-      (uint32_t)transport->options.control_inbox->slot_count;
+  if (metrics.current_slots >=
+      (uint32_t)transport->options.control_inbox->slot_count) {
+    return false;
+  }
+  /* Inbound outbox gate: pause reading new mind messages when the outbox is
+   * low so a burst of inbound RPCs can never overflow the outbox. */
+  iterate_kit_spsc_ring_metrics(transport->options.control_outbox, &outbox_metrics);
+  const uint32_t outbox_slots =
+      (uint32_t)transport->options.control_outbox->slot_count;
+  const uint32_t reserve = outbox_slots > 4U ? 4U : 1U;
+  return outbox_metrics.current_slots + reserve <= outbox_slots;
 }
 
 static void receive_control_messages(
@@ -822,8 +841,8 @@ static enum iterate_kit_token_refresh_result refresh_access_token(
           transport->options.configuration->oauth_client_id,
           transport->refresh_token,
           transport->oauth_resource,
-          transport->websocket_receive_storage,
-          sizeof(transport->websocket_receive_storage));
+          websocket_receive_storage_psram,
+          sizeof(websocket_receive_storage_psram));
   while (result == ITERATE_KIT_TOKEN_REFRESH_WOULD_BLOCK) {
     result = iterate_kit_token_refresh_step(
         &transport->token_refresh, &transport->tokens);
@@ -1256,12 +1275,12 @@ enum iterate_kit_status iterate_kit_itx_transport_prepare(
   websocket_options = (struct iterate_kit_websocket_client_options){
     .url = transport->websocket_url,
     .headers = transport->websocket_headers,
-    .receive_storage = transport->websocket_receive_storage,
+    .receive_storage = websocket_receive_storage_psram,
     .receive_storage_capacity =
-        sizeof(transport->websocket_receive_storage),
-    .transmit_storage = transport->websocket_transmit_storage,
+        sizeof(websocket_receive_storage_psram),
+    .transmit_storage = websocket_transmit_storage_psram,
     .transmit_storage_capacity =
-        sizeof(transport->websocket_transmit_storage),
+        sizeof(websocket_transmit_storage_psram),
     .keepalive_ms = ITERATE_KIT_VOICE_HOP_KEEPALIVE_MS,
     .stream = &iterate_kit_esp_tls_stream_ops,
     .stream_context = &transport->stream,

@@ -56,6 +56,13 @@ CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=12
 
 # TLS record buffers come from PSRAM, not the internal heap.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# Required by esp_peer DTLS-SRTP self-signed cert generation on ESP-IDF 6.x (mbedTLS 4.x).
+CONFIG_MBEDTLS_SSL_PROTO_DTLS=y
+CONFIG_MBEDTLS_SSL_DTLS_SRTP=y
+CONFIG_MBEDTLS_X509_CREATE_C=y
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Push >=4 KiB allocs (esp_peer RTP/ICE/DTLS, Opus encoder/decoder) to PSRAM so internal SRAM stays free for Wi-Fi/AES DMA.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 
 # system.update boots a new image PENDING_VERIFY; a reset before the transport
 # first reaches READY boots the previous one (platforms/iterate_esp_idf/system_update.c).

@@ -1,2 +1,2 @@
 dependencies:
-  espressif/esp-sr: "==2.4.7"
+  espressif/esp-sr: "==2.6.2"

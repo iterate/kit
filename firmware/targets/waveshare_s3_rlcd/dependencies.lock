@@ -9,6 +9,16 @@ dependencies:
       path: c
       type: git
     version: a9e3703f62eb09d21d8b3af3abf666180f4609a7
+  espressif/esp_audio_codec:
+    component_hash: 97643cfbc71e68b2bbf6aeaf91d1a5e385ece2accf94660710584c985dd3e1fc
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.7.0
   espressif/esp_codec_dev:
     component_hash: df70f10af8d7b922add7b9d07372c9c97ab356e58d72b7a892050227c2d44348
     dependencies:
@@ -19,6 +29,24 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.5.11
+  espressif/esp_libsrtp:
+    component_hash: 131560184c73ec09f77d8904a2db709307803f0f9f111898921b6966776eac15
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.0.0
+  espressif/esp_peer:
+    component_hash: dadf5a9055e169271596608adb799936accc4d3a51350e4701d60489c447fbea
+    dependencies:
+    - name: espressif/esp_libsrtp
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^1.0.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.5.8
   espressif/led_strip:
     component_hash: 28621486f77229aaf81c71f5e15d6fbf36c2949cf11094e07090593e659e7639
     dependencies:
@@ -35,9 +63,11 @@ dependencies:
     version: 6.1.0
 direct_dependencies:
 - capnweb
+- espressif/esp_audio_codec
 - espressif/esp_codec_dev
+- espressif/esp_peer
 - espressif/led_strip
 - idf
-manifest_hash: df7e15f98f8438c7fd49f012828190937000c3d4114bfe16620d9199be79069e
+manifest_hash: 663032358e192fa6c40f35fbcf1d125c7510d349e4a4414b9568af12f0337679
 target: esp32s3
 version: 3.0.0
