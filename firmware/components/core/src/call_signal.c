@@ -591,18 +591,30 @@ static void on_call_facet_complete(
 
   struct capnweb_expression page_e = expr_str(cs->page);
   struct capnweb_expression name_e = expr_str(cs->device);
-  struct capnweb_object_field fields[2];
+  struct capnweb_expression framed_e;
+  framed_e.kind = CAPNWEB_EXPRESSION_BOOLEAN;
+  framed_e.value.boolean = true;
+  struct capnweb_expression standby_e;
+  standby_e.kind = CAPNWEB_EXPRESSION_BOOLEAN;
+  standby_e.value.boolean = cs->standby_only;
+  struct capnweb_object_field fields[4];
   fields[0].key.data = "page";
   fields[0].key.length = 4U;
   fields[0].value = &page_e;
   fields[1].key.data = "name";
   fields[1].key.length = 4U;
   fields[1].value = &name_e;
+  fields[2].key.data = "framed";
+  fields[2].key.length = 6U;
+  fields[2].value = &framed_e;
+  fields[3].key.data = "standby";
+  fields[3].key.length = 7U;
+  fields[3].value = &standby_e;
 
   struct capnweb_expression input_obj;
   input_obj.kind = CAPNWEB_EXPRESSION_OBJECT;
   input_obj.value.object.fields = fields;
-  input_obj.value.object.count = 2U;
+  input_obj.value.object.count = 4U;
 
   cs->req_device_socket.pending = true;
   cs->req_device_socket.epoch = cs->epoch;
@@ -630,7 +642,7 @@ static void on_close_device_socket_complete(
   if (req) req->pending = false;
 }
 
-enum capnweb_status iterate_kit_call_signal_start(
+static enum capnweb_status call_signal_start_internal(
     struct iterate_kit_call_signal *cs,
     const struct iterate_kit_call_signal_callbacks *callbacks,
     struct capnweb_session *session,
@@ -639,8 +651,10 @@ enum capnweb_status iterate_kit_call_signal_start(
     const char *call_context,
     const char *page,
     const char *device,
-    bool invite_ai) {
-  if (!cs || !callbacks || !session || !call_stream || !subscription ||
+    bool invite_ai,
+    bool standby_only,
+    bool reuse_device_socket) {
+  if (!cs || !callbacks || !session || !call_stream || (!standby_only && !subscription) ||
       !call_context || !*call_context || !page || !*page || !device || !*device) {
     return CAPNWEB_E_INVALID_ARGUMENT;
   }
@@ -659,6 +673,8 @@ enum capnweb_status iterate_kit_call_signal_start(
   struct iterate_kit_call_signal_req saved_unpublish = cs->req_unpublish;
   struct iterate_kit_call_signal_req saved_call_facet = cs->req_call_facet;
   struct iterate_kit_call_signal_req saved_device_socket = cs->req_device_socket;
+  struct capnweb_remote_capability saved_call_cap = cs->call_facet;
+  const bool had_call_cap = cs->has_call_facet;
   memset(cs, 0, sizeof(*cs));
   cs->req_facet = saved_facet;
   cs->req_ice = saved_ice;
@@ -670,19 +686,27 @@ enum capnweb_status iterate_kit_call_signal_start(
   cs->req_unpublish = saved_unpublish;
   cs->req_call_facet = saved_call_facet;
   cs->req_device_socket = saved_device_socket;
+  if (reuse_device_socket && had_call_cap) {
+    cs->call_facet = saved_call_cap;
+    cs->has_call_facet = true;
+  }
   cs->epoch = next_epoch;
   cs->cb = *callbacks;
   cs->session = session;
   cs->call_stream = call_stream;
   cs->subscription = subscription;
   cs->invite_ai = invite_ai;
+  cs->standby_only = standby_only;
+  cs->reuse_device_socket = reuse_device_socket;
   snprintf(cs->call_context, sizeof(cs->call_context), "%s", call_context);
   snprintf(cs->page, sizeof(cs->page), "%s", page);
   snprintf(cs->device, sizeof(cs->device), "%s", device);
   snprintf(cs->source, sizeof(cs->source), "device-%s", page);
-  cs->state = ITERATE_KIT_CALL_SIGNAL_OPENING;
+  cs->state = reuse_device_socket ? ITERATE_KIT_CALL_SIGNAL_LIVE : ITERATE_KIT_CALL_SIGNAL_OPENING;
 
-  if (cs->cb.on_device_socket != NULL) {
+  if (reuse_device_socket) {
+    /* Standby PCM WebSocket is already connected: only append call/join-requested! */
+  } else if (cs->cb.on_device_socket != NULL) {
     /* Fast binary PCM WebSocket path: mint a signed DeviceLeg socket directly on
      * CallFacet in parallel with call/join-requested (zero SFU / DTLS / ICE). */
     struct capnweb_expression arg = expr_str("call");
@@ -702,6 +726,9 @@ enum capnweb_status iterate_kit_call_signal_start(
       cs->req_call_facet.pending = false;
       fail_signal(cs, "facets.get(call) send failed");
       return st;
+    }
+    if (standby_only) {
+      return CAPNWEB_OK;
     }
   } else {
     enum capnweb_status st = iterate_kit_stream_subscription_open(
@@ -928,11 +955,11 @@ enum capnweb_status iterate_kit_call_signal_renegotiate(
   return st;
 }
 
-enum capnweb_status iterate_kit_call_signal_leave(
-    struct iterate_kit_call_signal *cs) {
+static enum capnweb_status call_signal_leave_internal(
+    struct iterate_kit_call_signal *cs, bool keep_device_socket) {
   if (!cs) return CAPNWEB_E_INVALID_ARGUMENT;
   cs->epoch++;
-  if (cs->has_call_facet && cs->session) {
+  if (!keep_device_socket && cs->has_call_facet && cs->session) {
     struct capnweb_expression arg = expr_str(cs->page);
     cs->req_device_socket.pending = true;
     cs->req_device_socket.epoch = cs->epoch;
@@ -993,6 +1020,59 @@ enum capnweb_status iterate_kit_call_signal_leave(
   cs->subscribed_track[0] = '\0';
   cs->state = ITERATE_KIT_CALL_SIGNAL_CLOSED;
   return CAPNWEB_OK;
+}
+
+enum capnweb_status iterate_kit_call_signal_start(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, subscription,
+      call_context, page, device, invite_ai, false, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_start_reuse_socket(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, subscription,
+      call_context, page, device, invite_ai, false, true);
+}
+
+enum capnweb_status iterate_kit_call_signal_prewarm(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    const char *call_context,
+    const char *page,
+    const char *device) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, NULL,
+      call_context, page, device, false, true, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_leave(
+    struct iterate_kit_call_signal *cs) {
+  return call_signal_leave_internal(cs, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_leave_keep_socket(
+    struct iterate_kit_call_signal *cs) {
+  return call_signal_leave_internal(cs, true);
 }
 
 void iterate_kit_call_signal_session_ended(struct iterate_kit_call_signal *cs) {

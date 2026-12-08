@@ -20,6 +20,8 @@ enum {
   PCM_WS_FRAME_SAMPLES = 320,
   PCM_WS_FRAME_BYTES = PCM_WS_FRAME_SAMPLES * 2,
   PCM_WS_TX_QUEUE_DEPTH = 64,
+  PCM_WS_CTRL_QUEUE_DEPTH = 4,
+  PCM_WS_CTRL_SLOT_BYTES = 48,
   PCM_WS_RX_STORAGE = 4096,
   PCM_WS_TX_STORAGE = 2048,
   PCM_WS_ACCUM_CAPACITY = 4096,
@@ -28,6 +30,7 @@ enum {
   PCM_WS_TASK_CORE = 1,
   PCM_WS_TLS_TIMEOUT_MS = 8000,
   PCM_WS_KEEPALIVE_MS = 20000,
+  PCM_WS_APP_PING_US = 25000000LL,
 };
 
 struct iterate_kit_pcm_ws_session {
@@ -43,8 +46,12 @@ struct iterate_kit_pcm_ws_session {
   bool rx_accum_overflow;
 
   QueueHandle_t tx_pcm_queue;
+  QueueHandle_t tx_ctrl_queue;
   int16_t tx_pending[PCM_WS_FRAME_SAMPLES];
   bool tx_has_pending;
+  char ctrl_pending[PCM_WS_CTRL_SLOT_BYTES];
+  bool ctrl_has_pending;
+  int64_t last_tx_us;
 
   TaskHandle_t task;
   atomic_bool running;
@@ -70,12 +77,39 @@ static void handle_complete_frame(iterate_kit_pcm_ws_session_t *s) {
     return;
   }
   if (s->rx_accum_opcode == ITERATE_KIT_WEBSOCKET_BINARY) {
-    if (s->rx_accum_len >= 2U && s->cb.on_remote_pcm) {
+    /* Detect 4-byte in-band "IT" header: [0x49, 0x54, flags, seq] + optional PCM16. */
+    const bool framed = s->rx_accum_len >= 4U &&
+        s->rx_accum[0] == 0x49U && s->rx_accum[1] == 0x54U &&
+        ((s->rx_accum_len - 4U) % sizeof(int16_t) == 0U);
+    if (framed) {
+      const uint8_t flags = s->rx_accum[2];
+      const size_t pcm_bytes = s->rx_accum_len - 4U;
+      const int16_t *pcm = pcm_bytes > 0U ? (const int16_t *)(s->rx_accum + 4U) : NULL;
+      if (pcm_bytes > 0U) atomic_fetch_add(&s->rx_frames, 1U);
+      if (s->cb.on_remote_pcm_framed) {
+        s->cb.on_remote_pcm_framed(s->cb.context, pcm, pcm_bytes / sizeof(int16_t), flags);
+      } else {
+        if ((flags & ITERATE_KIT_PCM_WS_FLAG_CLEAR_BEFORE) != 0U && s->cb.on_clear) {
+          s->cb.on_clear(s->cb.context);
+        }
+        if (pcm != NULL && s->cb.on_remote_pcm) {
+          s->cb.on_remote_pcm(s->cb.context, pcm, pcm_bytes / sizeof(int16_t));
+        }
+      }
+    } else if (s->rx_accum_len >= 2U) {
       atomic_fetch_add(&s->rx_frames, 1U);
-      s->cb.on_remote_pcm(
-          s->cb.context,
-          (const int16_t *)s->rx_accum,
-          s->rx_accum_len / sizeof(int16_t));
+      if (s->cb.on_remote_pcm_framed) {
+        s->cb.on_remote_pcm_framed(
+            s->cb.context,
+            (const int16_t *)s->rx_accum,
+            s->rx_accum_len / sizeof(int16_t),
+            0U);
+      } else if (s->cb.on_remote_pcm) {
+        s->cb.on_remote_pcm(
+            s->cb.context,
+            (const int16_t *)s->rx_accum,
+            s->rx_accum_len / sizeof(int16_t));
+      }
     }
   } else if (s->rx_accum_opcode == ITERATE_KIT_WEBSOCKET_TEXT) {
     const size_t n = s->rx_accum_len < sizeof(s->rx_accum) - 1U
@@ -141,6 +175,7 @@ static void pcm_ws_task(void *arg) {
   }
 
   ESP_LOGI(TAG, "PCM WebSocket connected");
+  s->last_tx_us = esp_timer_get_time();
   set_state(s, ITERATE_KIT_WEBRTC_STATE_CONNECTED);
 
   while (atomic_load(&s->running)) {
@@ -153,6 +188,33 @@ static void pcm_ws_task(void *arg) {
     if (ctrl == ITERATE_KIT_WEBSOCKET_TX_FAILED) {
       set_state(s, ITERATE_KIT_WEBRTC_STATE_FAILED);
       break;
+    }
+
+    /* 1b. Drain outbound JSON control messages (start/stop/ping) ahead of PCM. */
+    if (!s->ctrl_has_pending && s->tx_ctrl_queue != NULL) {
+      if (xQueueReceive(s->tx_ctrl_queue, s->ctrl_pending, 0) == pdTRUE) {
+        s->ctrl_has_pending = true;
+      } else if (now_us - s->last_tx_us >= PCM_WS_APP_PING_US) {
+        snprintf(s->ctrl_pending, sizeof(s->ctrl_pending), "%s", "{\"type\":\"ping\"}");
+        s->ctrl_has_pending = true;
+      }
+    }
+    if (s->ctrl_has_pending) {
+      const enum iterate_kit_websocket_tx_result tx =
+          iterate_kit_websocket_client_send(
+              &s->ws,
+              ITERATE_KIT_WEBSOCKET_TEXT,
+              (const uint8_t *)s->ctrl_pending,
+              strlen(s->ctrl_pending));
+      if (tx == ITERATE_KIT_WEBSOCKET_TX_SENT) {
+        s->ctrl_has_pending = false;
+        s->last_tx_us = now_us;
+        progressed = true;
+      } else if (tx == ITERATE_KIT_WEBSOCKET_TX_FAILED) {
+        atomic_fetch_add(&s->tx_errors, 1U);
+        set_state(s, ITERATE_KIT_WEBRTC_STATE_FAILED);
+        goto done;
+      }
     }
 
     /* 2. Receive inbound binary PCM16 frames and text control ("clear") frames. */
@@ -192,8 +254,8 @@ static void pcm_ws_task(void *arg) {
       }
     }
 
-    /* 3. Drain outbound 640-byte binary PCM16 mic frames (lossless). */
-    for (int tx_i = 0; tx_i < 4; ++tx_i) {
+    /* 3. Drain outbound 640-byte binary PCM16 mic frames (lossless, 8/iter for instant pre-roll burst). */
+    for (int tx_i = 0; tx_i < 8; ++tx_i) {
       if (!s->tx_has_pending) {
         if (xQueueReceive(s->tx_pcm_queue, s->tx_pending, 0) != pdTRUE) break;
         s->tx_has_pending = true;
@@ -206,6 +268,7 @@ static void pcm_ws_task(void *arg) {
               PCM_WS_FRAME_BYTES);
       if (tx == ITERATE_KIT_WEBSOCKET_TX_SENT) {
         s->tx_has_pending = false;
+        s->last_tx_us = now_us;
         atomic_fetch_add(&s->tx_frames, 1U);
         progressed = true;
       } else if (tx == ITERATE_KIT_WEBSOCKET_TX_PROGRESS ||
@@ -248,7 +311,11 @@ iterate_kit_pcm_ws_session_t *iterate_kit_pcm_ws_open(
 
   s->tx_pcm_queue = xQueueCreateWithCaps(
       PCM_WS_TX_QUEUE_DEPTH, PCM_WS_FRAME_BYTES, MALLOC_CAP_SPIRAM);
-  if (!s->tx_pcm_queue) {
+  s->tx_ctrl_queue = xQueueCreateWithCaps(
+      PCM_WS_CTRL_QUEUE_DEPTH, PCM_WS_CTRL_SLOT_BYTES, MALLOC_CAP_SPIRAM);
+  if (!s->tx_pcm_queue || !s->tx_ctrl_queue) {
+    if (s->tx_pcm_queue) vQueueDeleteWithCaps(s->tx_pcm_queue);
+    if (s->tx_ctrl_queue) vQueueDeleteWithCaps(s->tx_ctrl_queue);
     free(s);
     return NULL;
   }
@@ -264,6 +331,7 @@ iterate_kit_pcm_ws_session_t *iterate_kit_pcm_ws_open(
       PCM_WS_TASK_CORE);
   if (ok != pdPASS) {
     vQueueDeleteWithCaps(s->tx_pcm_queue);
+    vQueueDeleteWithCaps(s->tx_ctrl_queue);
     free(s);
     return NULL;
   }
@@ -282,6 +350,10 @@ void iterate_kit_pcm_ws_close(iterate_kit_pcm_ws_session_t *s) {
     vQueueDeleteWithCaps(s->tx_pcm_queue);
     s->tx_pcm_queue = NULL;
   }
+  if (s->tx_ctrl_queue) {
+    vQueueDeleteWithCaps(s->tx_ctrl_queue);
+    s->tx_ctrl_queue = NULL;
+  }
   free(s);
 }
 
@@ -296,6 +368,23 @@ bool iterate_kit_pcm_ws_send_pcm(
     return false;
   }
   return xQueueSend(s->tx_pcm_queue, samples, 0) == pdTRUE;
+}
+
+bool iterate_kit_pcm_ws_send_control(
+    iterate_kit_pcm_ws_session_t *s,
+    const char *json) {
+  if (!s || !json || json[0] == '\0' || !s->tx_ctrl_queue) return false;
+  if ((iterate_kit_webrtc_state_t)atomic_load(&s->state) != ITERATE_KIT_WEBRTC_STATE_CONNECTED) {
+    return false;
+  }
+  char slot[PCM_WS_CTRL_SLOT_BYTES];
+  snprintf(slot, sizeof(slot), "%s", json);
+  return xQueueSend(s->tx_ctrl_queue, slot, 0) == pdTRUE;
+}
+
+void iterate_kit_pcm_ws_flush_tx(iterate_kit_pcm_ws_session_t *s) {
+  if (!s || !s->tx_pcm_queue) return;
+  xQueueReset(s->tx_pcm_queue);
 }
 
 iterate_kit_webrtc_state_t iterate_kit_pcm_ws_state(

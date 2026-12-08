@@ -77,6 +77,18 @@ bool iterate_kit_pcm_ws_send_pcm(
   return false;
 }
 
+bool iterate_kit_pcm_ws_send_control(
+    iterate_kit_pcm_ws_session_t *session,
+    const char *json) {
+  (void)session;
+  (void)json;
+  return false;
+}
+
+void iterate_kit_pcm_ws_flush_tx(iterate_kit_pcm_ws_session_t *session) {
+  (void)session;
+}
+
 iterate_kit_webrtc_state_t iterate_kit_pcm_ws_state(
     const iterate_kit_pcm_ws_session_t *session) {
   return session ? session->state : ITERATE_KIT_WEBRTC_STATE_IDLE;

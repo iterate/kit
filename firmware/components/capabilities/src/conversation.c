@@ -6,6 +6,8 @@
 
 static const char *const start_path[] = {"conversation", "start"};
 static const char *const join_path[] = {"conversation", "join"};
+static const char *const ring_path[] = {"conversation", "ring"};
+static const char *const cancel_ring_path[] = {"conversation", "cancelRing"};
 static const char *const stream_path[] = {"conversation", "stream"};
 static const char *const end_path[] = {"conversation", "end"};
 
@@ -114,6 +116,54 @@ static enum capnweb_status join(
   return capnweb_reply_set_boolean(reply, true);
 }
 
+static enum capnweb_status ring(
+    void *context,
+    const struct capnweb_call *call,
+    struct capnweb_reply *reply) {
+  struct iterate_kit_conversation_control *conversation = context;
+  enum capnweb_status status = CAPNWEB_OK;
+  if (!parse_options(call, reply, false, true, conversation, &status)) {
+    return status;
+  }
+  conversation->caller[0] = '\0';
+  conversation->ring_timeout_ms = 30000U;
+  if (call != NULL && call->has_arguments &&
+      capnweb_value_array_size(&call->arguments) > 0U) {
+    struct capnweb_value object = {0};
+    struct capnweb_value field = {0};
+    if (iterate_kit_read_object_argument(call, &object)) {
+      if (capnweb_value_object_get(&object, "caller", &field)) {
+        size_t caller_len = 0U;
+        if (!iterate_kit_read_string_field(
+                &object, "caller", conversation->caller, sizeof(conversation->caller), &caller_len)) {
+          return capnweb_reply_set_error(reply, "TypeError", "conversation caller must be a string");
+        }
+      }
+      if (capnweb_value_object_get(&object, "timeoutMs", &field)) {
+        int64_t timeout = 0;
+        if (!iterate_kit_read_int_field(&object, "timeoutMs", &timeout) ||
+            timeout < 1000 || timeout > 120000) {
+          return capnweb_reply_set_error(
+              reply, "RangeError", "conversation timeoutMs must be 1000..120000");
+        }
+        conversation->ring_timeout_ms = (uint32_t)timeout;
+      }
+    }
+  }
+  conversation->ring_call = true;
+  return capnweb_reply_set_boolean(reply, true);
+}
+
+static enum capnweb_status cancel_ring(
+    void *context,
+    const struct capnweb_call *call,
+    struct capnweb_reply *reply) {
+  struct iterate_kit_conversation_control *conversation = context;
+  (void)call;
+  conversation->cancel_ring = true;
+  return capnweb_reply_set_boolean(reply, true);
+}
+
 static enum capnweb_status stream(
     void *context,
     const struct capnweb_call *call,
@@ -142,6 +192,8 @@ struct iterate_kit_module iterate_kit_conversation_control_module(
   static const struct iterate_kit_method methods[] = {
     {start_path, 2U, start},
     {join_path, 2U, join},
+    {ring_path, 2U, ring},
+    {cancel_ring_path, 2U, cancel_ring},
     {stream_path, 2U, stream},
     {end_path, 2U, end},
   };

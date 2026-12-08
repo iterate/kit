@@ -168,10 +168,37 @@ static void test_stream_and_end(void) {
   capnweb_session_close(&f.session);
 }
 
+static void test_ring_and_cancel_ring(void) {
+  static struct fixture f;
+  fixture_init(&f);
+
+  const char *reply = call_method(
+      &f,
+      "ring",
+      "[{\"context\":\"/agents/main\",\"caller\":\"Jonas\",\"say\":\"Pick up\",\"timeoutMs\":15000}]");
+  assert(strstr(reply, "[\"resolve\",1,true]") != NULL);
+  assert(f.ctrl.ring_call);
+  assert(f.ctrl.invite_ai);
+  assert(strcmp(f.ctrl.context, "/agents/main") == 0);
+  assert(strcmp(f.ctrl.caller, "Jonas") == 0);
+  assert(strcmp(f.ctrl.say, "Pick up") == 0);
+  assert(f.ctrl.ring_timeout_ms == 15000U);
+
+  reply = call_method(&f, "cancelRing", "[]");
+  assert(strstr(reply, "[\"resolve\",2,true]") != NULL);
+  assert(f.ctrl.cancel_ring);
+
+  reply = call_method(&f, "ring", "[{\"timeoutMs\":100}]");
+  assert(strstr(reply, "[\"reject\",3,[\"error\",\"RangeError\"") != NULL);
+
+  capnweb_session_close(&f.session);
+}
+
 int main(void) {
   test_start_default_and_with_options();
   test_join_requires_valid_context();
   test_stream_and_end();
+  test_ring_and_cancel_ring();
   printf("conversation_capability_test: OK\n");
   return 0;
 }

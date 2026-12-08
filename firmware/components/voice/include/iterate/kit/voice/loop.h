@@ -71,6 +71,8 @@ struct iterate_kit_voice_view {
   bool fault;
   /** Credential rejected by the mind (requires re-provisioning). */
   bool credential_refused;
+  /** Incoming call is ringing on this device (awaiting button pickup). */
+  bool ringing;
   /**
    * A session the wake word starts gets a spoken answer from the loop ("Hello!",
    * or why it cannot talk), so the board plays no wake chime for it.

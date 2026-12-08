@@ -292,3 +292,8 @@ iterate_kit_add_test(iterate-kit-screen-test screen_test.c
 
 iterate_kit_add_test(iterate-kit-face-capability-test face_capability_test.c
   LINK iterate-kit-capabilities iterate-kit-avatar)
+
+iterate_kit_add_core_test(iterate-kit-ima-adpcm-test ima_adpcm_test.c)
+iterate_kit_add_core_test(iterate-kit-audio-player-test audio_player_test.c)
+iterate_kit_add_test(iterate-kit-speaker-capability-test speaker_capability_test.c
+  LINK iterate-kit-capabilities)

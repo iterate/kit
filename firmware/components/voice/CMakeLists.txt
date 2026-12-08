@@ -7,7 +7,7 @@ set(ITERATE_KIT_VOICE_SOURCES src/voice_loop.c)
 if(COMMAND idf_component_register)
   idf_component_register(
     SRCS ${ITERATE_KIT_VOICE_SOURCES}
-    INCLUDE_DIRS include
+    INCLUDE_DIRS include ../../assets/prompts
     REQUIRES
       audio
       capnweb
@@ -46,7 +46,7 @@ else()
   # darwin platform's for targets/mac.
   function(iterate_kit_add_voice_loop NAME PLATFORM_INCLUDE)
     add_library(${NAME} STATIC ${ITERATE_KIT_VOICE_SOURCES})
-    target_include_directories(${NAME} PUBLIC include "${PLATFORM_INCLUDE}")
+    target_include_directories(${NAME} PUBLIC include "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/prompts" "${PLATFORM_INCLUDE}")
     target_link_libraries(${NAME} PUBLIC
       iterate-kit-audio
       iterate-kit-capabilities

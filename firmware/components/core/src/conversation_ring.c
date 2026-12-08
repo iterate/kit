@@ -62,6 +62,26 @@ void iterate_kit_conversation_ring_animate(
     return;
   }
 
+  /* Incoming call ringing: unmistakable dual bright cyan-emerald rotating arcs pulsing at 2 Hz. */
+  if (state->ringing) {
+    animation->microphone = 0.0f;
+    animation->speaker = 0.0f;
+    animation->presence = 0.0f;
+    const float head = (float)(now_ms % 900U) * (6.2831853f / 900.0f);
+    const float pulse = 0.45f + 0.55f * (0.5f - 0.5f * cosf((float)(now_ms % 500U) * (6.2831853f / 500.0f)));
+    for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
+      const float angle = (float)i * (6.2831853f / 12.0f);
+      const float arc = 0.5f + 0.5f * cosf(2.0f * (angle - head));
+      const float glow = arc * arc * pulse;
+      pixels[i] = (struct iterate_kit_rgb8){
+        clamp_u8(2.0f + 4.0f * glow),
+        clamp_u8(6.0f + 46.0f * glow),
+        clamp_u8(8.0f + 34.0f * glow),
+      };
+    }
+    return;
+  }
+
   const bool listening = state->microphone_listening;
   const bool active = listening || state->conversation_active;
   const bool ready = state->network == ITERATE_KIT_NETWORK_CONNECTED &&

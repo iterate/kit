@@ -87,6 +87,8 @@ struct iterate_kit_call_signal {
   bool published;
   bool confirmed;
   bool invite_ai;
+  bool standby_only;
+  bool reuse_device_socket;
 
   char call_context[128];
   char page[ITERATE_KIT_CALL_PAGE_CAPACITY];
@@ -142,7 +144,30 @@ enum capnweb_status iterate_kit_call_signal_renegotiate(
     struct iterate_kit_call_signal *cs,
     const char *sdp);
 
+enum capnweb_status iterate_kit_call_signal_start_reuse_socket(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai);
+
+enum capnweb_status iterate_kit_call_signal_prewarm(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    const char *call_context,
+    const char *page,
+    const char *device);
+
 enum capnweb_status iterate_kit_call_signal_leave(
+    struct iterate_kit_call_signal *cs);
+
+enum capnweb_status iterate_kit_call_signal_leave_keep_socket(
     struct iterate_kit_call_signal *cs);
 
 void iterate_kit_call_signal_session_ended(struct iterate_kit_call_signal *cs);

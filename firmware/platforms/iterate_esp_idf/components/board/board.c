@@ -1,4 +1,5 @@
 #include "iterate/kit/platforms/board.h"
+#include "iterate/kit/platforms/audio_debug.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -383,6 +384,9 @@ static void present(void *context, const struct iterate_kit_voice_view *value) {
     iterate_kit_voice_view_lights(value, &lights);
     lights.microphone_muted = microphone_muted;
     (void)iterate_kit_led_ring_present(&lights, esp_timer_get_time());
+  }
+  if (value->wifi_connected || value->link_ready) {
+    iterate_kit_audio_debug_http_start();
   }
   if (board->status_led_gpio >= 0) (void)gpio_set_level(board->status_led_gpio, value->link_ready);
   if (board->extra != NULL && board->extra->present != NULL) board->extra->present(NULL, value);

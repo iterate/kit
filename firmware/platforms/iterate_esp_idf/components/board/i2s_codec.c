@@ -1,4 +1,5 @@
 #include "iterate/kit/platforms/i2s_codec.h"
+#include "iterate/kit/platforms/audio_debug.h"
 #include "iterate/kit/platforms/wake_word.h"
 #include "iterate/kit/starvation_ledger.h"
 #include "iterate/kit/capabilities/health.h"
@@ -612,6 +613,10 @@ static enum iterate_kit_status read_channels(void *context, int16_t *samples, si
           channel_facts.capture_gain, samples, raw, count, &extracted,
           &capture_metrics) != ITERATE_KIT_OK || extracted != count) return ITERATE_KIT_IO_ERROR;
   const bool playing = iterate_kit_i2s_codec_speaker_is_playing();
+  iterate_kit_audio_debug_tap_mic(
+      samples,
+      channel_facts.capture_shape.diagnostic_slot >= 0 ? raw : NULL,
+      count);
   portENTER_CRITICAL(&codec_lock);
   mic_raw_peak = capture_metrics.diagnostic_peak;
   mic_clean_peak = capture_metrics.processed_peak;
@@ -626,6 +631,7 @@ static enum iterate_kit_status read_channels(void *context, int16_t *samples, si
 
 static enum iterate_kit_status write_channels(void *context, const int16_t *samples, size_t count) {
   (void)context;
+  iterate_kit_audio_debug_tap_spk(samples, count);
   static int32_t words[320 * 6];
   static struct iterate_kit_pcm_playback_resampler resampler;
   size_t bytes = 0U;
@@ -730,6 +736,24 @@ void iterate_kit_i2s_codec_reset_echo_peaks(void) {
   portENTER_CRITICAL(&codec_lock);
   echo_raw_peak = 0U;
   echo_clean_peak = 0U;
+  portEXIT_CRITICAL(&codec_lock);
+}
+
+void iterate_kit_i2s_codec_get_capture_tuning(uint8_t *slot, uint8_t *gain) {
+  portENTER_CRITICAL(&codec_lock);
+  if (slot != NULL) *slot = channel_facts.capture_shape.uplink_slot;
+  if (gain != NULL) *gain = channel_facts.capture_gain;
+  portEXIT_CRITICAL(&codec_lock);
+}
+
+void iterate_kit_i2s_codec_set_capture_tuning(uint8_t slot, uint8_t gain) {
+  portENTER_CRITICAL(&codec_lock);
+  if (slot < channel_facts.capture_shape.slots) {
+    channel_facts.capture_shape.uplink_slot = slot;
+  }
+  if (gain >= 1U) {
+    channel_facts.capture_gain = gain;
+  }
   portEXIT_CRITICAL(&codec_lock);
 }
 

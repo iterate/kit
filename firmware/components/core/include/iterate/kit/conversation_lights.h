@@ -75,6 +75,8 @@ struct iterate_kit_conversation_visual_state {
   bool conversation_active;
   bool media_ready;
   bool media_failed;
+  /** Incoming call is ringing on this device (awaiting button pickup). */
+  bool ringing;
   /** Hardware microphone rail is cut: steady dim red, except during a fault. */
   bool microphone_muted;
   /**
