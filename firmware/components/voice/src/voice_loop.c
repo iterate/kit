@@ -313,6 +313,8 @@ EXT_RAM_BSS_ATTR static struct {
   atomic_int webrtc_pub_state;
   atomic_int webrtc_sub_state;
   uint32_t webrtc_call_seq;
+  bool webrtc_always_on;
+  bool webrtc_invite_ai;
   struct iterate_kit_call_ice_server webrtc_ice[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
   size_t webrtc_ice_count;
   /* The agent context (`/agents/main`), opened once per connection. */
@@ -1462,7 +1464,7 @@ static void press_if_ready(void) {
           "/agents/main",
           page,
           client_name,
-          true) != CAPNWEB_OK) {
+          runtime.webrtc_invite_ai) != CAPNWEB_OK) {
     end_local_activation("opening-failed", "call join failed");
     return;
   }
@@ -2054,7 +2056,7 @@ static size_t health_json(char *out, size_t capacity) {
       "\"clock\":\"%s\","
       "\"resetReason\":\"%s\",\"restartNote\":\"%s\","
       "\"connection\":\"%s\","
-      "\"callActive\":%s,\"wantsCall\":%s,"
+      "\"callActive\":%s,\"wantsCall\":%s,\"alwaysOn\":%s,"
       "\"hasStreamCap\":%s,\"outboxFree\":%u,"
       "\"gateOpen\":%s,\"activationStartedMs\":%" PRIu64
       ",\"firstMicAppendOffsetMs\":%" PRId64
@@ -2081,6 +2083,7 @@ static size_t health_json(char *out, size_t capacity) {
       iterate_kit_itx_connection_state_name(runtime.connection.state),
       runtime.view.call_active ? "true" : "false",
       runtime.view.wants_call ? "true" : "false",
+      runtime.webrtc_always_on ? "true" : "false",
       runtime.device_stream.has_capability ? "true" : "false",
       (unsigned)(CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots),
       gate_open ? "true" : "false",
@@ -2603,9 +2606,32 @@ void iterate_kit_voice_loop_step(void) {
      * the start_call/end_call edges a press gives. The intent block below
      * applies the end first, so an end and a start in one pass are a restart.
      */
-    runtime.intent.start_call |= runtime.conversation_control.start_call;
-    runtime.intent.end_call |= runtime.conversation_control.end_call;
+    if (runtime.conversation_control.start_stream) {
+      runtime.webrtc_always_on = true;
+      runtime.webrtc_invite_ai = false;
+      runtime.intent.start_call = true;
+    }
+    if (runtime.conversation_control.start_call) {
+      runtime.webrtc_always_on = false;
+      runtime.webrtc_invite_ai = true;
+      runtime.intent.start_call = true;
+    }
+    if (runtime.conversation_control.end_call) {
+      runtime.webrtc_always_on = false;
+      runtime.intent.end_call = true;
+    }
     runtime.conversation_control = (struct iterate_kit_conversation_control){0};
+    /* Physical button press always invites the AI; physical end/mute clears always-on. */
+    if (runtime.intent.end_call || runtime.intent.microphone_muted) {
+      runtime.webrtc_always_on = false;
+    } else if (runtime.intent.start_call && !runtime.webrtc_always_on) {
+      runtime.webrtc_invite_ai = true;
+    }
+    /* In always-on ("baby monitor") mode, auto-republish whenever mounted and idle. */
+    if (runtime.webrtc_always_on && !runtime.intent.microphone_muted &&
+        !runtime.activation_live && device_bound()) {
+      runtime.intent.start_call = true;
+    }
     /*
      * Publish the mounted project connection at idle. The device's relay
      * context opens after provisioning, so requiring it here would leave a

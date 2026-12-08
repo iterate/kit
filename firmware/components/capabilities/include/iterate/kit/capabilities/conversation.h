@@ -22,6 +22,7 @@ extern "C" {
  */
 struct iterate_kit_conversation_control {
   bool start_call;
+  bool start_stream;
   bool end_call;
 };
 
