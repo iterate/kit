@@ -105,13 +105,24 @@ static void protocol_failure(
 static bool inbox_has_room(
     struct iterate_kit_itx_transport *transport) {
   struct iterate_kit_spsc_ring_metrics metrics;
+  struct iterate_kit_spsc_ring_metrics outbox_metrics;
   if (transport->control_inbox.write_acquired) {
     return true;
   }
   iterate_kit_spsc_ring_metrics(
       transport->options.control_inbox, &metrics);
-  return metrics.current_slots <
-      (uint32_t)transport->options.control_inbox->slot_count;
+  if (metrics.current_slots >=
+      (uint32_t)transport->options.control_inbox->slot_count) {
+    return false;
+  }
+  /* Inbound outbox gate: pause reading new mind messages when the outbox is
+   * low so a burst of inbound RPCs can never overflow the outbox. */
+  iterate_kit_spsc_ring_metrics(
+      transport->options.control_outbox, &outbox_metrics);
+  const uint32_t outbox_slots =
+      (uint32_t)transport->options.control_outbox->slot_count;
+  const uint32_t reserve = outbox_slots > 4U ? 4U : 1U;
+  return outbox_metrics.current_slots + reserve <= outbox_slots;
 }
 
 static void receive_messages(

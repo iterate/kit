@@ -545,8 +545,27 @@ enum capnweb_status iterate_kit_call_signal_start(
     return CAPNWEB_E_INVALID_ARGUMENT;
   }
 
+  /* Preserve existing req_* epochs so late callbacks from a prior call that
+   * are still in flight inside Cap'n Web never match the new call's epoch. */
   uint32_t next_epoch = cs->epoch + 1U;
+  if (next_epoch == 0U) next_epoch = 1U;
+  struct iterate_kit_call_signal_req saved_facet = cs->req_facet;
+  struct iterate_kit_call_signal_req saved_ice = cs->req_ice;
+  struct iterate_kit_call_signal_req saved_publish = cs->req_publish;
+  struct iterate_kit_call_signal_req saved_snapshot = cs->req_snapshot;
+  struct iterate_kit_call_signal_req saved_confirm = cs->req_confirm;
+  struct iterate_kit_call_signal_req saved_pull = cs->req_pull;
+  struct iterate_kit_call_signal_req saved_renegotiate = cs->req_renegotiate;
+  struct iterate_kit_call_signal_req saved_unpublish = cs->req_unpublish;
   memset(cs, 0, sizeof(*cs));
+  cs->req_facet = saved_facet;
+  cs->req_ice = saved_ice;
+  cs->req_publish = saved_publish;
+  cs->req_snapshot = saved_snapshot;
+  cs->req_confirm = saved_confirm;
+  cs->req_pull = saved_pull;
+  cs->req_renegotiate = saved_renegotiate;
+  cs->req_unpublish = saved_unpublish;
   cs->epoch = next_epoch;
   cs->cb = *callbacks;
   cs->session = session;

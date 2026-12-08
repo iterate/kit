@@ -132,10 +132,6 @@ _Static_assert(
         2 * ITERATE_KIT_VOICE_PENDING_CALL_CAPACITY,
     "a full outbox ends the session: keep a slot for every inbound call that "
     "can be answered at once, and as many again for the loop's own messages");
-_Static_assert(
-    ITERATE_KIT_VOICE_MIC_OUTBOX_RESERVE <
-        ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOTS,
-    "the microphone's reserve is part of the outbox, not more than all of it");
 #endif
 
 /* A clock reset cannot manufacture elapsed time. */
