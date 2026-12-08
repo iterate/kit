@@ -166,7 +166,7 @@ static esp_err_t handle_status(httpd_req_t *req) {
   uint8_t gain = 0U;
   iterate_kit_i2s_codec_get_capture_tuning(&slot, &gain);
 
-  char buf[512];
+  char buf[640];
   const int n = snprintf(
       buf, sizeof(buf),
       "{\"sampleRate\":%u,\"ringFrames\":%u,"
@@ -176,7 +176,8 @@ static esp_err_t handle_status(httpd_req_t *req) {
       "\"spkRms\":%" PRIu32 ",\"spkPeak\":%" PRIu32 ","
       "\"micClipped\":%" PRIu32 ","
       "\"captureSlot\":%u,\"captureGain\":%u,"
-      "\"heapFree\":%u,\"psramFree\":%u}\n",
+      "\"internalFree\":%u,\"internalMin\":%u,\"internalLargest\":%u,"
+      "\"dmaLargest\":%u,\"psramFree\":%u}\n",
       AUDIO_DEBUG_SAMPLE_RATE, AUDIO_DEBUG_RING_FRAMES,
       __atomic_load_n(&dbg.mic_pos, __ATOMIC_RELAXED),
       __atomic_load_n(&dbg.spk_pos, __ATOMIC_RELAXED),
@@ -189,6 +190,9 @@ static esp_err_t handle_status(httpd_req_t *req) {
       __atomic_load_n(&dbg.mic_clipped, __ATOMIC_RELAXED),
       (unsigned)slot, (unsigned)gain,
       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
       (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, buf, n);
@@ -328,7 +332,7 @@ void iterate_kit_audio_debug_http_start(void) {
   config.ctrl_port = 32769;
   config.core_id = 0;
   config.task_priority = tskIDLE_PRIORITY + 2;
-  config.stack_size = 4096;
+  config.stack_size = 3072;
   config.max_open_sockets = 3;
   config.lru_purge_enable = true;
 
