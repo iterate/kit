@@ -22,7 +22,8 @@
     "firmware:configure": "python3 firmware/tools/generate-atlases.py && cmake -S firmware -B firmware/.build/host -DCMAKE_BUILD_TYPE=Debug -DITERATE_KIT_SANITIZE=ON",
     "firmware:build:host": "pnpm firmware:configure && cmake --build firmware/.build/host --parallel",
     "firmware:test:host": "pnpm firmware:build:host && ctest --test-dir firmware/.build/host --output-on-failure",
-    "firmware:build": "node ./scripts/firmware-release.ts build"
+    "firmware:build": "node ./scripts/firmware-release.ts build",
+    "firmware:sim": "node ./scripts/sim.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
