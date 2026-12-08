@@ -56,16 +56,16 @@ static bool clock_slug(char *out, size_t capacity);
 static uint32_t abandon_speaker_audio(void);
 static void end_local_activation(const char *reason, const char *status);
 #include "iterate/kit/announcer.h"
+#include "iterate/kit/call_signal.h"
 #include "iterate/kit/configuration.h"
-#include "iterate/kit/tinyvoice.h"
 #include "iterate/kit/itx_connection.h"
 #include "iterate/kit/microphone_flush.h"
 #include "iterate/kit/peer.h"
 #include "iterate/kit/platforms/provisioning.h"
 #include "iterate/kit/platforms/itx_transport.h"
+#include "iterate/kit/platforms/webrtc_media.h"
 #include "iterate/kit/spsc_ring.h"
 #include "iterate/kit/stream_subscription.h"
-#include "iterate/kit/voice_stream.h"
 #include "iterate/kit/voice_device_profile.h"
 #include "iterate/kit/voice/loop.h"
 #include "iterate/kit/voice_playout.h"
@@ -106,23 +106,23 @@ enum {
   CONTROL_OUTBOX_SLOT_CAPACITY =
       ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOT_CAPACITY,
   /*
-   * The inbox rides PSRAM (512 KiB), and overflowing it is SESSION-FATAL, so
-   * it is sized for the worst legitimate burst rather than the average: a
-   * paced answer clumps at TCP granularity, and pulling a recording off the
-   * card adds a call per chunk on top. It holds 64 slots; measured
-   * high-water was 46 of them during ordinary use, and a recording pull
-   * concurrent with a call has overflowed it.
+   * The inbox rides PSRAM (256 KiB). A full inbox is not fatal: the network
+   * task stops reading and TCP backpressure holds the sender (inbox_has_room
+   * in each transport), so the slot count sets latency under a burst and
+   * nothing else. It held 64 slots while speaker PCM rode this socket
+   * (measured high-water 46); voice_device_profile.h sizes it for control
+   * traffic alone.
    */
   CONTROL_INBOX_SLOTS = ITERATE_KIT_VOICE_CONTROL_INBOX_SLOTS,
   /*
-   * 64, not 16. Pushing into a FULL outbox returns CAPNWEB_E_TRANSPORT, and
-   * this peer terminalizes on that — the session ends, the turn is lost, and
-   * the screen sits on "listening". Measured: every opening turn died
-   * this way (appCapnweb=-4 at the moment the microphone opened).
+   * Pushing into a FULL outbox returns CAPNWEB_E_TRANSPORT, and this peer
+   * terminalizes on that — the session ends, the turn is lost, and the
+   * screen sits on "listening". Measured while the microphone rode this
+   * socket with 16 slots: every opening turn died this way (appCapnweb=-4 at
+   * the moment the microphone opened), and 64 slots absorbed the burst.
    *
-   * The microphone is bursty — three seconds of speech, then nothing — so the
-   * fix is room to absorb a burst rather than a faster drain. 64 slots is
-   * ~5 s of uplink at 8 KiB each, in PSRAM, which this board has to spare.
+   * The microphone is WebRTC now. What is left is control traffic, and
+   * voice_device_profile.h holds the rule that sizes the outbox for it.
    */
   CONTROL_OUTBOX_SLOTS = ITERATE_KIT_VOICE_CONTROL_OUTBOX_SLOTS,
   /*
@@ -138,9 +138,8 @@ enum {
   /* A board's DMA ring depth reaches the loop only as
    * `facts->speaker_dry_wait_ms`, which is read on every dry wait. */
   FRAME_BYTES = ITERATE_KIT_VOICE_FRAME_BYTES,
-  /* One local activation gets one finite opening attempt: the relay's own
-   * deadline is 5 s from its dial, and the press costs it nothing. */
-  OPENING_DEADLINE_MS = 5000U,
+  /* Allow full ICE gathering + DTLS-SRTP handshake to Cloudflare Realtime SFU. */
+  OPENING_DEADLINE_MS = 15000U,
   MIC_QUEUE_DEPTH = ITERATE_KIT_VOICE_MIC_QUEUE_DEPTH,
   /* Covers WakeNet plus board-poll handoff without retaining idle room audio. */
   MIC_PRE_ROLL_FRAMES = 25,
@@ -306,24 +305,31 @@ EXT_RAM_BSS_ATTR static struct {
   struct iterate_kit_peer peer;
   /* conversation.start()/end(): latched edges, taken with the board's poll. */
   struct iterate_kit_conversation_control conversation_control;
-  struct iterate_kit_voice_stream voice_stream_storage;
-  struct iterate_kit_voice_stream *voice_stream;
-  /* The device's relay context, opened once per connection. */
+  struct iterate_kit_call_signal call_signal;
+  iterate_kit_webrtc_session_t *webrtc_pub;
+  iterate_kit_webrtc_session_t *webrtc_sub;
+  QueueHandle_t webrtc_rx_queue;
+  QueueHandle_t webrtc_sdp_queue;
+  atomic_int webrtc_pub_state;
+  atomic_int webrtc_sub_state;
+  uint32_t webrtc_call_seq;
+  struct iterate_kit_call_ice_server webrtc_ice[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
+  size_t webrtc_ice_count;
+  /* The agent context (`/agents/main`), opened once per connection. */
   struct iterate_kit_stream device_stream;
   struct iterate_kit_stream_subscription subscriptions[4];
-  struct iterate_kit_stream terminal_stream;
   /* Local answer epoch for the face timeline. */
   uint32_t answers_started;
   /** Answers that replaced speaker audio not yet heard. */
   uint32_t answers_superseded_midplay;
   /* Board uptime when the latest answer started. */
   uint32_t last_answer_start_uptime_ms;
-  uint32_t voice_stream_generation;
+  uint32_t boot_to_ws_ms;
+  uint32_t boot_to_ready_ms;
   /* Health serialization must fit completely; truncation is not sent. */
-  char stats_buffer[2816];
+  char stats_buffer[3584];
   uint32_t stats_sequence;
   enum iterate_kit_itx_transport_state last_transport_state;
-  enum iterate_kit_voice_stream_state last_voice_stream_state;
   /* Cross-task audio plumbing. */
   QueueHandle_t mic_queue;
   QueueHandle_t speaker_queue;
@@ -466,25 +472,14 @@ EXT_RAM_BSS_ATTR static struct {
    */
   atomic_bool answer_declared_done;
   /*
-   * THE BOARD'S OWN VOICE: its connection status, out loud, before and without
-   * a conversation. The announcer says what and when; tinyvoice renders it on
-   * this task, and the board plays it. A clip player keeps the pointer, so a
-   * rendered phrase stays allocated until well after it has played.
+   * Spoken status prompts: announcer decides what and when; static WAV clips
+   * (16 kHz mono PCM16 recordings) plug in here via status_voice_say().
    */
   struct {
     bool enabled;
-    enum iterate_kit_tinyvoice_tune tune;
     struct iterate_kit_announcer announcer;
-    struct iterate_kit_tinyvoice synth;
-    /* Hello and Call ended, rendered once and kept: every call uses them. */
-    int16_t *kept[ITERATE_KIT_ANNOUNCEMENT_COUNT];
-    size_t kept_samples[ITERATE_KIT_ANNOUNCEMENT_COUNT];
-    /* The status phrase playing, freed once it has played. */
-    int16_t *status;
-    /* Last pass had a session open or opening, to see one end. */
     bool was_in_session;
     uint64_t busy_until_ms;
-    /* A clip may have raised a gated amplifier that nothing else will lower. */
     bool speaker_raised;
   } status_voice;
 } runtime;
@@ -554,17 +549,20 @@ static void on_session_ended(void *context) {
   for (size_t index = 0U; index < 4U; ++index) {
     iterate_kit_stream_subscription_session_ended(&runtime.subscriptions[index]);
   }
+  if (runtime.webrtc_pub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_pub);
+    runtime.webrtc_pub = NULL;
+  }
+  if (runtime.webrtc_sub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_sub);
+    runtime.webrtc_sub = NULL;
+  }
+  atomic_store_explicit(&runtime.webrtc_pub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  atomic_store_explicit(&runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  iterate_kit_call_signal_session_ended(&runtime.call_signal);
   iterate_kit_stream_session_ended(&runtime.device_stream);
-  (void)iterate_kit_voice_stream_close(runtime.voice_stream);
-  runtime.voice_stream_generation = 0U;
-  /* The next session provisions again: idempotent, and the proof the device
-   * still has its contexts. */
   runtime.device.pending = false;
   runtime.device.ready = false;
-  iterate_kit_stream_session_ended(&runtime.terminal_stream);
-  for (size_t index = 0U; index < TERMINAL_PENDING_CAPACITY; ++index) {
-    runtime.pending_terminals[index].stream = NULL;
-  }
 }
 
 static uint64_t now_ms(void *context) {
@@ -717,64 +715,6 @@ static uint32_t abandon_speaker_audio(void) {
     board_answer(&note);
   }
   return bytes;
-}
-
-static void end_authoritative_activation(const char *status);
-
-static void on_control(
-    void *context, enum iterate_kit_voice_stream_control control) {
-  (void)context;
-  if (control == ITERATE_KIT_VOICE_STREAM_CONTROL_SPEECH_STARTED) {
-    /* Replacement precedes its new audio. Abandoning resets the playout clock
-     * and disarms its starvation accounting on this task. */
-    if (abandon_speaker_audio() > 0U) ++runtime.answers_superseded_midplay;
-    ++runtime.answers_started;
-    runtime.last_answer_start_uptime_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    atomic_store_explicit(
-        &runtime.answer_declared_done, false, memory_order_release);
-    runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
-  } else if (control == ITERATE_KIT_VOICE_STREAM_CONTROL_RESPONSE_DONE) {
-    /*
-     * The answer is finished, so a dry buffer from here is not a deficit —
-     * it is simply the end. Telling playback that keeps concealment meaning
-     * "audio failed to arrive in time", which is the only reading worth
-     * having: without it every answer contributed a settle window's worth of
-     * concealed frames and the metric could never reach zero.
-     */
-    atomic_store_explicit(
-        &runtime.speaker_answer_done_generation,
-        atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
-        memory_order_release);
-    atomic_store_explicit(
-        &runtime.answer_declared_done, true, memory_order_release);
-    /* The terminal control follows the final frame; let queued audio drain. */
-    /* The answer is complete: back to waiting for the next turn. */
-    runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_IDLE;
-    runtime.view.status = "ready";
-  } else if (control == ITERATE_KIT_VOICE_STREAM_CONTROL_CALL_ACCEPTED) {
-    /* A newly accepted call must not inherit prior speaker audio. */
-    (void)abandon_speaker_audio();
-    atomic_store_explicit(
-        &runtime.speaker_answer_done_generation, UINT32_MAX, memory_order_release);
-    atomic_store_explicit(
-        &runtime.answer_declared_done, false, memory_order_release);
-    ESP_LOGI(tag, "new call accepted: speaker queue emptied for a fresh sender");
-    if (runtime.activation_live && runtime.press_to_accepted_ms == 0U) {
-      runtime.press_to_accepted_ms =
-          (uint32_t)iterate_kit_voice_elapsed_ms(now_ms(NULL), runtime.activation_started_at_ms);
-    }
-    runtime.view.call_active = (true);
-    runtime.opening_started_at_ms = 0U;
-    runtime.opening_outcome = OPENING_ACCEPTED;
-    runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_IDLE;
-    runtime.view.status = "ready";
-  } else if (control == ITERATE_KIT_VOICE_STREAM_CONTROL_CALL_ENDED) {
-    /* An authoritative end abandons queued audio and its accounting. */
-    (void)abandon_speaker_audio();
-    end_authoritative_activation("call ended");
-    runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_IDLE;
-    runtime.view.status = ("call ended");
-  }
 }
 
 static bool playback_apply_reprime(
@@ -1231,38 +1171,58 @@ static void begin_activation(uint64_t now) {
   runtime.opening_outcome = OPENING_WAITING;
 }
 
-static bool queue_terminal(const char *reason) {
-  size_t slot;
-  if (runtime.activation[0] == '\0') return true;
-  if (runtime.pending_terminal_count > 0U) {
-    const size_t last =
-        (runtime.pending_terminal_head + runtime.pending_terminal_count - 1U) %
-        TERMINAL_PENDING_CAPACITY;
-    if (strcmp(runtime.pending_terminals[last].activation, runtime.activation) ==
-        0) {
-      return true;
-    }
+/* Emit a structured device/telemetry event to the mind stream so call metrics
+ * (connect timings, Opus TX/RX, memory, errors) flow into data.iterate.com. */
+static void emit_call_telemetry(const char *reason) {
+  if (!runtime.activation_live || !runtime.call_started_sent) return;
+  if (runtime.device_stream.state != ITERATE_KIT_STREAM_READY) return;
+  iterate_kit_webrtc_stats_t pub_stats, sub_stats;
+  iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
+  iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  char payload[640];
+  int n = snprintf(
+      payload,
+      sizeof(payload),
+      "[{\"type\":\"device/telemetry\",\"payload\":{"
+      "\"device\":\"%s\",\"reason\":\"%s\","
+      "\"pressToAcceptedMs\":%" PRIu32 ",\"pressToFirstAudioMs\":%" PRIu32 ","
+      "\"bootToWsMs\":%" PRIu32 ",\"bootToReadyMs\":%" PRIu32 ","
+      "\"opusTxFrames\":%" PRIu32 ",\"opusRxFrames\":%" PRIu32 ","
+      "\"opusTxErrors\":%" PRIu32 ",\"opusRxErrors\":%" PRIu32 ","
+      "\"internalFree\":%" PRIu32 ",\"internalMin\":%" PRIu32 ","
+      "\"resetReason\":\"%s\",\"lastError\":\"%s\"}}]",
+      runtime.facts && runtime.facts->device_name ? runtime.facts->device_name : "unknown",
+      reason ? reason : "ended",
+      runtime.press_to_accepted_ms,
+      runtime.press_to_first_audio_ms,
+      runtime.boot_to_ws_ms,
+      runtime.boot_to_ready_ms,
+      pub_stats.opus_tx_frames,
+      sub_stats.opus_rx_frames,
+      pub_stats.opus_tx_errors,
+      sub_stats.opus_rx_errors,
+      (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+      (uint32_t)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+      iterate_kit_platform_reset_reason_name(),
+      runtime.call_signal.last_error);
+  if (n > 0 && (size_t)n < sizeof(payload)) {
+    (void)iterate_kit_stream_append(&runtime.device_stream, payload, (size_t)n);
   }
-  if (runtime.pending_terminal_count == TERMINAL_PENDING_CAPACITY) return false;
-  slot = (runtime.pending_terminal_head + runtime.pending_terminal_count) %
-      TERMINAL_PENDING_CAPACITY;
-  memcpy(
-      runtime.pending_terminals[slot].activation,
-      runtime.activation,
-      sizeof(runtime.pending_terminals[slot].activation));
-  memcpy(
-      runtime.pending_terminals[slot].stream_path,
-      stream_path,
-      sizeof(runtime.pending_terminals[slot].stream_path));
-  runtime.pending_terminals[slot].reason = reason;
-  runtime.pending_terminals[slot].stream = runtime.voice_stream->stream;
-  ++runtime.pending_terminal_count;
-  return true;
 }
 
 /* Fence the call's callbacks at once; the device's subscription stays for the next call. */
 static void fence_activation(void) {
-  iterate_kit_voice_stream_end_call(runtime.voice_stream);
+  if (runtime.webrtc_pub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_pub);
+    runtime.webrtc_pub = NULL;
+  }
+  if (runtime.webrtc_sub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_sub);
+    runtime.webrtc_sub = NULL;
+  }
+  atomic_store_explicit(&runtime.webrtc_pub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  atomic_store_explicit(&runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  (void)iterate_kit_call_signal_leave(&runtime.call_signal);
   runtime.call_started_sent = false;
 }
 
@@ -1292,116 +1252,170 @@ static void close_activation_locally(const char *status) {
 
 static void end_local_activation(const char *reason, const char *status) {
   if (runtime.activation_live) ESP_LOGI(tag, "call ended here: %s", reason);
-  bool queued;
-  /* Every local end is immediately audible: discard the old answer before
-   * fencing capture or waiting for its terminal to reach the stream. */
   (void)abandon_speaker_audio();
-  /* A terminal is required only after this activation's press reached the stream. */
-  queued = !runtime.activation_live || !runtime.call_started_sent || queue_terminal(reason);
-  /* `pending_terminals` owns the ID now, and a queued terminal fences later
-   * microphone appends, so the ended call must stop governing local intent. */
-  close_activation_locally(queued ? status : "cancel backlog full");
-  if (!queued) ESP_LOGE(tag, "terminal backlog full for activation");
-}
-
-/* The server has already accepted the terminal; fence only local audio. */
-static void end_authoritative_activation(const char *status) {
-  if (!runtime.activation_live) return;
-  ESP_LOGI(tag, "call ended by the server");
+  emit_call_telemetry(reason);
   close_activation_locally(status);
 }
 
-static const char *const ensure_voice_device_path[] = {"voice", "ensureVoiceDevice"};
+struct webrtc_local_sdp_msg {
+  bool is_offer;
+  char mid[32];
+  char sdp[ITERATE_KIT_CALL_SDP_CAPACITY];
+};
 
-/* The device's relay context answered and is open on this connection. */
-static bool device_bound(void) {
-  return runtime.device.ready && runtime.device.generation == runtime.connection.generation &&
-      runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY &&
-      runtime.voice_stream_generation == runtime.connection.generation;
+static void on_webrtc_pub_state_cb(void *context, iterate_kit_webrtc_state_t state) {
+  (void)context;
+  atomic_store_explicit(&runtime.webrtc_pub_state, (int)state, memory_order_release);
 }
 
-/* Open the device's relay context, then its one subscription. */
+static void on_webrtc_sub_state_cb(void *context, iterate_kit_webrtc_state_t state) {
+  (void)context;
+  atomic_store_explicit(&runtime.webrtc_sub_state, (int)state, memory_order_release);
+}
+
+static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_tx_scratch;
+static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_rx_scratch;
+
+static void on_webrtc_local_sdp_cb(
+    void *context, const char *sdp, const char *audio_mid, bool is_offer) {
+  (void)context;
+  if (!runtime.webrtc_sdp_queue || !sdp || !audio_mid) return;
+  webrtc_sdp_tx_scratch.is_offer = is_offer;
+  snprintf(webrtc_sdp_tx_scratch.mid, sizeof(webrtc_sdp_tx_scratch.mid), "%s", audio_mid);
+  snprintf(webrtc_sdp_tx_scratch.sdp, sizeof(webrtc_sdp_tx_scratch.sdp), "%s", sdp);
+  (void)xQueueSend(runtime.webrtc_sdp_queue, &webrtc_sdp_tx_scratch, 0);
+}
+
+static void on_webrtc_remote_pcm_cb(
+    void *context, const int16_t *samples, size_t sample_count) {
+  (void)context;
+  if (!runtime.webrtc_rx_queue || !samples) return;
+  size_t offset = 0U;
+  while (offset + FRAME_SAMPLES <= sample_count) {
+    (void)xQueueSend(runtime.webrtc_rx_queue, &samples[offset], 0);
+    offset += FRAME_SAMPLES;
+  }
+}
+
+static void on_call_joined_cb(
+    void *context,
+    const struct iterate_kit_call_ice_server *ice_servers,
+    size_t ice_server_count) {
+  (void)context;
+  iterate_kit_webrtc_ice_server_t mapped[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
+  if (ice_server_count > ITERATE_KIT_CALL_MAX_ICE_SERVERS) {
+    ice_server_count = ITERATE_KIT_CALL_MAX_ICE_SERVERS;
+  }
+  runtime.webrtc_ice_count = ice_server_count;
+  for (size_t i = 0U; i < ice_server_count; ++i) {
+    runtime.webrtc_ice[i] = ice_servers[i];
+    mapped[i].url = runtime.webrtc_ice[i].url;
+    mapped[i].username = runtime.webrtc_ice[i].username[0] ? runtime.webrtc_ice[i].username : NULL;
+    mapped[i].credential = runtime.webrtc_ice[i].credential[0] ? runtime.webrtc_ice[i].credential : NULL;
+  }
+  const iterate_kit_webrtc_config_t cfg = {
+    .ice_servers = ice_server_count ? mapped : NULL,
+    .ice_server_count = ice_server_count,
+    .sample_rate_hz = 16000U,
+    .opus_bitrate = 24000U,
+    .direction = ITERATE_KIT_WEBRTC_DIR_SEND_ONLY,
+    .force_relay = false,
+  };
+  const iterate_kit_webrtc_callbacks_t cbs = {
+    .context = NULL,
+    .on_state = on_webrtc_pub_state_cb,
+    .on_local_sdp = on_webrtc_local_sdp_cb,
+    .on_remote_pcm = NULL,
+  };
+  if (runtime.webrtc_pub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_pub);
+    runtime.webrtc_pub = NULL;
+  }
+  runtime.webrtc_pub = iterate_kit_webrtc_open(&cfg, &cbs);
+  if (runtime.webrtc_pub == NULL) {
+    ESP_LOGE(tag, "webrtc pub open failed");
+    end_local_activation("webrtc-open-failed", "webrtc open failed");
+    return;
+  }
+  ESP_LOGI(tag, "webrtc pub session opened (%u ICE servers)", (unsigned)ice_server_count);
+}
+
+static void on_call_remote_sdp_cb(void *context, const char *sdp, bool is_sub_offer) {
+  (void)context;
+  if (!sdp) return;
+  if (!is_sub_offer) {
+    if (!runtime.webrtc_pub || !iterate_kit_webrtc_set_remote_sdp(runtime.webrtc_pub, sdp)) {
+      ESP_LOGE(tag, "webrtc pub set_remote_sdp failed");
+      end_local_activation("webrtc-sdp-failed", "webrtc pub sdp failed");
+    }
+    return;
+  }
+  if (runtime.webrtc_sub == NULL) {
+    iterate_kit_webrtc_ice_server_t mapped[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
+    for (size_t i = 0U; i < runtime.webrtc_ice_count; ++i) {
+      mapped[i].url = runtime.webrtc_ice[i].url;
+      mapped[i].username = runtime.webrtc_ice[i].username[0] ? runtime.webrtc_ice[i].username : NULL;
+      mapped[i].credential = runtime.webrtc_ice[i].credential[0] ? runtime.webrtc_ice[i].credential : NULL;
+    }
+    const iterate_kit_webrtc_config_t cfg = {
+      .ice_servers = runtime.webrtc_ice_count ? mapped : NULL,
+      .ice_server_count = runtime.webrtc_ice_count,
+      .sample_rate_hz = 16000U,
+      .opus_bitrate = 24000U,
+      .direction = ITERATE_KIT_WEBRTC_DIR_RECV_ONLY,
+      .force_relay = false,
+    };
+    const iterate_kit_webrtc_callbacks_t cbs = {
+      .context = NULL,
+      .on_state = on_webrtc_sub_state_cb,
+      .on_local_sdp = on_webrtc_local_sdp_cb,
+      .on_remote_pcm = on_webrtc_remote_pcm_cb,
+    };
+    runtime.webrtc_sub = iterate_kit_webrtc_open(&cfg, &cbs);
+    if (runtime.webrtc_sub == NULL) {
+      ESP_LOGE(tag, "webrtc sub open failed");
+      return;
+    }
+  }
+  if (!iterate_kit_webrtc_set_remote_sdp(runtime.webrtc_sub, sdp)) {
+    ESP_LOGE(tag, "webrtc sub set_remote_sdp failed");
+  }
+}
+
+static void on_call_failed_cb(void *context, const char *reason) {
+  (void)context;
+  ESP_LOGE(tag, "call signaling failed: %s", reason ? reason : "unknown");
+  end_local_activation("call-signal-failed", reason ? reason : "call failed");
+}
+
+/* The agent context (`/agents/main`) is open on this connection. */
+static bool device_bound(void) {
+  return runtime.device.ready && runtime.device.generation == runtime.connection.generation &&
+      runtime.device_stream.state == ITERATE_KIT_STREAM_READY;
+}
+
+/* Open the mind's agent context (`/agents/main`) once per connection. */
 static void bind_device_if_ready(void) {
   struct iterate_kit_stream *const stream = &runtime.device_stream;
-  struct iterate_kit_stream_subscription *subscription = NULL;
-  if (!runtime.device.ready || runtime.device.generation != runtime.connection.generation ||
-      runtime.voice_stream_generation == runtime.connection.generation) return;
+  if (!runtime.device.ready || runtime.device.generation != runtime.connection.generation) return;
   if (iterate_kit_stream_reclaimable(stream) && stream->state != ITERATE_KIT_STREAM_FAILED) {
     if (iterate_kit_stream_get(stream, &runtime.connection.session,
-            runtime.connection.mount.project_capability, stream_path) != CAPNWEB_OK) {
-      ESP_LOGE(tag, "voice device stream open failed");
+            runtime.connection.mount.project_capability, "/agents/main") != CAPNWEB_OK) {
+      ESP_LOGE(tag, "agent stream open failed");
     }
     return;
   }
   if (stream->state == ITERATE_KIT_STREAM_FAILED) {
-    ESP_LOGE(tag, "voice device stream get failed: %d", stream->status);
+    ESP_LOGE(tag, "agent stream get failed: %d", stream->status);
     (void)iterate_kit_stream_close(stream);
     runtime.device.ready = false;
     runtime.device.generation = 0U;
     iterate_kit_retry_gate_defer(&runtime.device.retry, (int64_t)now_ms(NULL) * 1000);
     return;
   }
-  if (stream->state != ITERATE_KIT_STREAM_READY) return;
-  for (size_t slot = 0U; slot < 4U; ++slot) {
-    if (iterate_kit_stream_subscription_reclaimable(&runtime.subscriptions[slot])) {
-      subscription = &runtime.subscriptions[slot];
-      break;
-    }
-  }
-  if (subscription == NULL) return;
-  const struct iterate_kit_voice_stream_options options = {
-    .stream_path = stream_path, .now_ms = now_ms, .clock_context = NULL,
-    .on_speaker = on_speaker_pcm, .on_control = on_control,
-  };
-  if (iterate_kit_voice_stream_bind(runtime.voice_stream, &options, stream, subscription) !=
-      CAPNWEB_OK) {
-    ESP_LOGE(tag, "voice device subscription failed");
-    return;
-  }
-  runtime.voice_stream_generation = runtime.connection.generation;
-  /* A rebind under a call already pressed (a remount) follows that call: the
-   * relay has it, so there is nothing to press again. */
-  if (runtime.activation_live && runtime.call_started_sent) {
-    iterate_kit_voice_stream_follow_call(
-        runtime.voice_stream, runtime.activation, runtime.opening_outcome == OPENING_ACCEPTED);
-    /* The failure cleared the view's call; the live call's own edge has already passed. */
-    runtime.view.call_active = runtime.voice_stream->call_active;
-  }
 }
 
-static void device_provisioned(void *context, const struct capnweb_result *result) {
-  struct capnweb_value path;
-  char provisioned_path[sizeof(stream_path)];
-  size_t length = 0U;
-  const uint32_t generation = (uint32_t)(uintptr_t)context;
-  runtime.device.pending = false;
-  if (generation != runtime.connection.generation ||
-      result->kind == CAPNWEB_RESULT_SESSION_ENDED) return;
-  if (result->kind != CAPNWEB_RESULT_VALUE ||
-      !capnweb_value_object_get(&result->value, "path", &path) ||
-      capnweb_value_copy_string(
-          &path, provisioned_path, sizeof(provisioned_path), &length) != CAPNWEB_OK ||
-      strcmp(provisioned_path, stream_path) != 0) {
-    ESP_LOGE(tag, "voice device provisioning failed");
-    runtime.device.generation = 0U;
-    if (runtime.device.retry_ready) {
-      iterate_kit_retry_gate_defer(&runtime.device.retry, (int64_t)now_ms(NULL) * 1000);
-    }
-    if (!runtime.activation_live) runtime.view.status = "voice device not provisioned";
-    return;
-  }
-  /* The stream opens from the loop (`bind_device_if_ready`): a session call
-   * from inside its own reply would interleave with the release it is writing. */
-  runtime.device.ready = true;
-  if (runtime.device.retry_ready) iterate_kit_retry_gate_reset(&runtime.device.retry);
-}
-
-/*
- * PROVISIONING, ONCE PER CONNECTION: the device's agent and its relay context
- * (`itx.voice.ensureVoiceDevice`), so a press is one append and never a setup.
- * A board with a screen names the client voice draws on; `screen` comes last
- * so a board without one sends the first field only.
- */
+/* No legacy `ensureVoiceDevice` RPC needed: CallDurableObject lives on `/agents/main`. */
 static void start_device_provisioning(void) {
   if (!runtime.device.retry_ready) {
     runtime.device.retry_ready =
@@ -1410,96 +1424,52 @@ static void start_device_provisioning(void) {
             (uint32_t)ITERATE_KIT_VOICE_REMOUNT_RETRY_MS,
             (uint32_t)ITERATE_KIT_VOICE_REMOUNT_RETRY_MAX_MS) == ITERATE_KIT_OK;
   }
-  if (runtime.device.pending || runtime.device.generation == runtime.connection.generation ||
-      !runtime.device.retry_ready ||
-      !iterate_kit_retry_gate_ready(&runtime.device.retry, (int64_t)now_ms(NULL) * 1000)) {
-    return;
-  }
-  bool has_screen = false;
-  for (size_t m = 0; m < runtime.peer.options.module_count; ++m) {
-    const struct iterate_kit_module *module = &runtime.peer.options.modules[m];
-    for (size_t n = 0; n < module->method_count; ++n) {
-      const struct iterate_kit_method *method = &module->methods[n];
-      if (method->path_count == 2 && strcmp(method->path[0], "screen") == 0 &&
-          strcmp(method->path[1], "info") == 0) has_screen = true;
-    }
-  }
-  const struct capnweb_expression client = {
-    CAPNWEB_EXPRESSION_STRING, {.string = {client_name, strlen(client_name)}},
-  };
-  const struct capnweb_object_field fields[] = {
-    {{"client", sizeof("client") - 1U}, &client},
-    {{"screen", sizeof("screen") - 1U}, &client},
-  };
-  const struct capnweb_expression args = {
-    CAPNWEB_EXPRESSION_OBJECT,
-    {.object = {fields, has_screen ? 2U : 1U}},
-  };
+  if (runtime.device.generation == runtime.connection.generation) return;
   runtime.device.generation = runtime.connection.generation;
-  runtime.device.ready = false;
-  runtime.device.pending = true;
-  if (capnweb_session_call_expressions(
-          &runtime.connection.session,
-          runtime.connection.mount.project_capability,
-          ensure_voice_device_path,
-          sizeof(ensure_voice_device_path) / sizeof(ensure_voice_device_path[0]),
-          &args,
-          1U,
-          device_provisioned,
-          (void *)(uintptr_t)runtime.connection.generation) != CAPNWEB_OK) {
-    ESP_LOGE(tag, "voice device provisioning call failed");
-    runtime.device.pending = false;
-    runtime.device.generation = 0U;
-    iterate_kit_retry_gate_defer(&runtime.device.retry, (int64_t)now_ms(NULL) * 1000);
-  }
+  runtime.device.pending = false;
+  runtime.device.ready = true;
 }
 
 /*
- * THE PRESS, once the device is bound: one append of `call-started`, and the
- * frames captured since the press follow it at once. An earlier call's
- * terminal goes first, so the relay hears A end before B starts.
+ * THE PRESS, once `/agents/main` is open: join CallDurableObject with a single
+ * bidirectional WebRTC SFU session and publish the microphone.
  */
 static void press_if_ready(void) {
-  if (!runtime.activation_live || runtime.call_started_sent || !device_bound() ||
-      runtime.pending_terminal_count > 0U) return;
-  if (iterate_kit_voice_stream_start_call(runtime.voice_stream, runtime.activation) !=
-      CAPNWEB_OK) {
-    end_local_activation("opening-failed", "press failed");
+  if (!runtime.activation_live || runtime.call_started_sent || !device_bound()) return;
+  struct iterate_kit_stream_subscription *subscription = NULL;
+  for (size_t slot = 0U; slot < 4U; ++slot) {
+    if (iterate_kit_stream_subscription_reclaimable(&runtime.subscriptions[slot])) {
+      subscription = &runtime.subscriptions[slot];
+      break;
+    }
+  }
+  if (subscription == NULL) return;
+  char page[ITERATE_KIT_CALL_PAGE_CAPACITY];
+  ++runtime.webrtc_call_seq;
+  snprintf(page, sizeof(page), "kit-%s-%" PRIu32, client_name, runtime.webrtc_call_seq);
+  const struct iterate_kit_call_signal_callbacks cbs = {
+    .context = NULL,
+    .on_joined = on_call_joined_cb,
+    .on_remote_sdp = on_call_remote_sdp_cb,
+    .on_failed = on_call_failed_cb,
+  };
+  if (iterate_kit_call_signal_start(
+          &runtime.call_signal,
+          &cbs,
+          &runtime.connection.session,
+          &runtime.device_stream,
+          subscription,
+          "/agents/main",
+          page,
+          client_name,
+          true) != CAPNWEB_OK) {
+    end_local_activation("opening-failed", "call join failed");
     return;
   }
   runtime.call_started_sent = true;
 }
 
-static void flush_pending_terminal(size_t outbox_free) {
-  const size_t slot = runtime.pending_terminal_head;
-  struct iterate_kit_stream *stream;
-  if (runtime.pending_terminal_count == 0U || outbox_free < 3U) return;
-  stream = runtime.pending_terminals[slot].stream;
-  if (stream == NULL) {
-    stream = &runtime.terminal_stream;
-    if (iterate_kit_stream_reclaimable(stream)) {
-      const enum capnweb_status status = iterate_kit_stream_get(
-          stream, &runtime.connection.session,
-          runtime.connection.mount.project_capability,
-          runtime.pending_terminals[slot].stream_path);
-      if (status != CAPNWEB_OK) {
-        ESP_LOGE(tag, "terminal stream open failed: %d", status);
-        return;
-      }
-    }
-    runtime.pending_terminals[slot].stream = stream;
-  }
-  if (stream->state != ITERATE_KIT_STREAM_READY) return;
-  if (iterate_kit_voice_stream_end_activation(
-          stream, runtime.pending_terminals[slot].activation,
-          runtime.pending_terminals[slot].reason) != CAPNWEB_OK) return;
-  /* The device's own relay context stays open for the next call. */
-  if (stream != &runtime.device_stream) (void)iterate_kit_stream_close(stream);
-  runtime.pending_terminals[slot].stream = NULL;
-  runtime.pending_terminal_head =
-      (runtime.pending_terminal_head + 1U) % TERMINAL_PENDING_CAPACITY;
-  --runtime.pending_terminal_count;
-}
+/* Legacy pending_terminals removed: WebRTC calls end via iterate_kit_call_signal_leave(). */
 
 /*
  * ONE COMPLETE WIRE FRAME, and everything that is true once per wire frame.
@@ -1911,14 +1881,14 @@ static size_t health_json(char *out, size_t capacity) {
    * is reported rather than inferred.
    */
   const bool gate_open =
-      (runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY) &&
-      transport.state == ITERATE_KIT_ITX_READY &&
-      runtime.voice_stream_generation == runtime.connection.generation;
+      device_bound() && transport.state == ITERATE_KIT_ITX_READY;
 
   const struct field fields[] = {
     {"connectionState", (uint32_t)runtime.connection.state},
     {"openingTimeouts", runtime.opening_timeouts},
-    /* The latest call, on this device's clock: 0 until it happens. */
+    /* Boot & call timings on this device's clock (0 until reached). */
+    {"bootToWsMs", runtime.boot_to_ws_ms},
+    {"bootToReadyMs", runtime.boot_to_ready_ms},
     {"pressToAcceptedMs", runtime.press_to_accepted_ms},
     {"pressToFirstAudioMs", runtime.press_to_first_audio_ms},
     {"deviceReady", device_bound() ? 1U : 0U},
@@ -1931,8 +1901,6 @@ static size_t health_json(char *out, size_t capacity) {
          ? 0U
          : (uint32_t)(uxQueueMessagesWaiting(runtime.mic_queue) * FRAME_MS)},
     {"seq", runtime.stats_sequence++},
-    {"framesSent", runtime.voice_stream->frames_sent},
-    {"frameFailures", runtime.voice_stream->frame_send_failures},
     {"micCaptured", runtime.mic_frames_captured},
     {"micDropped", runtime.mic_frames_dropped},
     {"micProcessFailures", runtime.mic_process_failures},
@@ -1967,7 +1935,6 @@ static size_t health_json(char *out, size_t capacity) {
      atomic_load_explicit(&runtime.mic_peak, memory_order_relaxed)},
     {"micPeakMax",
      atomic_load_explicit(&runtime.mic_peak_max, memory_order_relaxed)},
-    {"spkFrames", runtime.voice_stream->spk_frames_received},
     {"spkPlayed", runtime.playout.stats.frames_played},
     {"spkOverflow",
      atomic_load_explicit(
@@ -1988,13 +1955,6 @@ static size_t health_json(char *out, size_t capacity) {
     {"spkMarginMinMs", runtime.playout.stats.margin_min_ms},
     {"spkWrites", runtime.playout.stats.writes},
     {"spkBadFrames", runtime.speaker_bad_frames},
-    /*
-     * A CHUNK THE DEVICE COULD NOT DECODE, which is the only way audio can
-     * fail to reach the speaker before it is queued: the sender paces the
-     * answer and no frame carries a call or an answer, so there is nothing
-     * for the device to refuse.
-     */
-    {"spkDecodeFailures", runtime.voice_stream->spk_decode_failures},
     {"spkDiscarded",
      atomic_load_explicit(
          &runtime.speaker_discarded_frames, memory_order_relaxed)},
@@ -2011,33 +1971,12 @@ static size_t health_json(char *out, size_t capacity) {
     {"spkLastAnswerStartUptimeMs", runtime.last_answer_start_uptime_ms},
     {"spkWaitPriming", runtime.playout.stats.waits_priming},
     {"spkAnswerDrains", runtime.playout.stats.waits_dry},
-    {"batches", runtime.voice_stream->batches_on_connection},
-    {"connGeneration", runtime.voice_stream->connection_generation},
-    /* Deliveries that never arrived: the times a range did not continue the
-     * last one. Nothing else can show one (stream_subscription.h). */
-    {"deliveryGaps", runtime.voice_stream->delivery_gaps},
     /* Hop liveness only — never application delivery credit. */
     {"wsPongs", metrics.websocket_pongs_received},
-    /* The session's own pulse, sent and answered, and the liveness watchdog's
-     * stronger evidence. Sent climbing while answered stands still is a socket
-     * that is open and a server that is not there. Counted per connection
-     * generation, unlike wsPongs, which counts per transport lifetime. */
     {"rootProbes", runtime.connection.mount.probes_sent},
     {"rootProbeAnswers", runtime.connection.mount.probes_answered},
-    /* Inbound capability dispatches served — the reachability proof. */
     {"servedDispatches", iterate_kit_peer_served_dispatches(&runtime.peer)},
-    {"bridgeAgeMs",
-     runtime.voice_stream->last_bridge_ms == 0U
-         ? 0U
-         : (uint32_t)iterate_kit_voice_elapsed_ms(
-               now, runtime.voice_stream->last_bridge_ms)},
-    {"downlinkRecycles", runtime.downlink_recycles},
     {"heartbeatRestarts", runtime.heartbeat_restarts},
-    {"batchAgeMs",
-     runtime.voice_stream->last_batch_ms == 0U
-         ? 0U
-         : (uint32_t)iterate_kit_voice_elapsed_ms(
-               now, runtime.voice_stream->last_batch_ms)},
     /*
      * THE THREE FIXED TABLES. Sized at boot and never grown; when one fills,
      * the next call fails with a status that names no table and the device
@@ -2095,29 +2034,42 @@ static size_t health_json(char *out, size_t capacity) {
    */
   char clock[20];
   if (!clock_slug(clock, sizeof(clock))) clock[0] = '\0';
+  iterate_kit_webrtc_stats_t pub_stats, sub_stats;
+  iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
+  iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  iterate_kit_webrtc_stats_t webrtc_stats = {
+    .opus_tx_frames = pub_stats.opus_tx_frames,
+    .opus_rx_frames = sub_stats.opus_rx_frames,
+    .opus_tx_errors = pub_stats.opus_tx_errors,
+    .opus_rx_errors = sub_stats.opus_rx_errors,
+  };
 
   /* The strings and the one 64-bit field, which do not fit the pair table. */
   written = snprintf(
       out,
       capacity,
-      "{\"transport\":\"%s\",\"voiceStream\":\"%s\",\"voiceStreamFailure\":\"%s\","
-      /* The device's relay context, and the call in progress on it. */
+      "{\"transport\":\"%s\","
       "\"conversation\":\"%s\",\"activation\":\"%s\","
       "\"opening\":\"%s\","
       "\"clock\":\"%s\","
-      /* WHY IT LAST RESTARTED. Uptime says one happened; only this
-       * says whether it was a panic, a stall or somebody's thumb. */
       "\"resetReason\":\"%s\",\"restartNote\":\"%s\","
       "\"connection\":\"%s\","
       "\"callActive\":%s,\"wantsCall\":%s,"
-      /* Opening inputs and capture-gate state. */
       "\"hasStreamCap\":%s,\"outboxFree\":%u,"
       "\"gateOpen\":%s,\"activationStartedMs\":%" PRIu64
       ",\"firstMicAppendOffsetMs\":%" PRId64
-      ",\"uptimeMs\":%" PRIu64,
+      ",\"uptimeMs\":%" PRIu64
+      ",\"webrtcState\":%d"
+      ",\"webrtcSubState\":%d"
+      ",\"callSignalState\":%d"
+      ",\"webrtcPage\":\"%s\""
+      ",\"webrtcSubscribedTrack\":\"%s\""
+      ",\"webrtcLastError\":\"%s\""
+      ",\"opusTxFrames\":%" PRIu32
+      ",\"opusRxFrames\":%" PRIu32
+      ",\"opusTxErrors\":%" PRIu32
+      ",\"opusRxErrors\":%" PRIu32,
       iterate_kit_itx_transport_state_name(transport.state),
-      iterate_kit_voice_stream_state_name(runtime.voice_stream->state),
-      iterate_kit_voice_stream_failure_name(runtime.voice_stream->failure),
       stream_path,
       runtime.activation_live ? runtime.activation : "",
       runtime.opening_outcome == OPENING_WAITING ? "waiting"
@@ -2127,9 +2079,9 @@ static size_t health_json(char *out, size_t capacity) {
       iterate_kit_platform_reset_reason_name(),
       iterate_kit_platform_last_restart_note(),
       iterate_kit_itx_connection_state_name(runtime.connection.state),
-      runtime.voice_stream->call_active ? "true" : "false",
+      runtime.view.call_active ? "true" : "false",
       runtime.view.wants_call ? "true" : "false",
-      (runtime.voice_stream->stream != NULL && runtime.voice_stream->stream->has_capability) ? "true" : "false",
+      runtime.device_stream.has_capability ? "true" : "false",
       (unsigned)(CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots),
       gate_open ? "true" : "false",
       runtime.activation_started_at_ms,
@@ -2138,7 +2090,17 @@ static size_t health_json(char *out, size_t capacity) {
           ? INT64_C(-1)
           : (int64_t)iterate_kit_voice_elapsed_ms(
                 runtime.first_mic_append_at_ms, runtime.activation_started_at_ms),
-      now);
+      now,
+      atomic_load_explicit(&runtime.webrtc_pub_state, memory_order_acquire),
+      atomic_load_explicit(&runtime.webrtc_sub_state, memory_order_acquire),
+      (int)runtime.call_signal.state,
+      runtime.call_signal.page,
+      runtime.call_signal.subscribed_track,
+      runtime.call_signal.last_error,
+      webrtc_stats.opus_tx_frames,
+      webrtc_stats.opus_rx_frames,
+      webrtc_stats.opus_tx_errors,
+      webrtc_stats.opus_rx_errors);
   if (written <= 0 || (size_t)written >= capacity) return 0U;
   used = (size_t)written;
 
@@ -2357,108 +2319,41 @@ enum {
   STATUS_VOICE_DEFAULT_PEAK = 19339,
 };
 
-static enum iterate_kit_tinyvoice_tune status_voice_tune(enum iterate_kit_status_voice voice) {
-  switch (voice) {
-    case ITERATE_KIT_STATUS_VOICE_DAISY_BELL:
-      return ITERATE_KIT_TINYVOICE_DAISY_BELL;
-    case ITERATE_KIT_STATUS_VOICE_AULD_LANG_SYNE:
-      return ITERATE_KIT_TINYVOICE_AULD_LANG_SYNE;
-    case ITERATE_KIT_STATUS_VOICE_LASS_OF_AUGHRIM:
-      return ITERATE_KIT_TINYVOICE_LASS_OF_AUGHRIM;
-    case ITERATE_KIT_STATUS_VOICE_SPOKEN:
-    case ITERATE_KIT_STATUS_VOICE_OFF:
-      return ITERATE_KIT_TINYVOICE_SPOKEN;
-    case ITERATE_KIT_STATUS_VOICE_GREENSLEEVES:
-    default:
-      return ITERATE_KIT_TINYVOICE_GREENSLEEVES;
-  }
-}
-
 static void status_voice_init(void) {
   const enum iterate_kit_status_voice voice =
       (enum iterate_kit_status_voice)runtime.configuration.status_voice;
   runtime.status_voice.enabled =
       runtime.board->play_clip != NULL && voice != ITERATE_KIT_STATUS_VOICE_OFF;
-  runtime.status_voice.tune = status_voice_tune(voice);
   const bool narrate = iterate_kit_platform_reset_by_person();
   iterate_kit_announcer_init(&runtime.status_voice.announcer, narrate, now_ms(NULL));
   ESP_LOGI(
-      tag, "status voice: %s%s (reset: %s)", iterate_kit_status_voice_name(voice),
-      runtime.board->play_clip == NULL ? ", but this board plays no clips"
-      : !runtime.status_voice.enabled   ? ""
-      : narrate                         ? ", narrating this boot"
-                                        : ", quiet: nobody caused this boot",
+      tag, "status prompts: %s (reset: %s)",
+      runtime.status_voice.enabled ? "wav-ready" : "off",
       iterate_kit_platform_reset_reason_name());
 }
 
-/* Render (or reuse) a phrase and hand it to the board. Only called once the last clip is over. */
+/* Hook for embedded 16 kHz mono WAV feedback clips (ElevenLabs/Gemini recordings). */
 static void status_voice_say(enum iterate_kit_announcement phrase, uint64_t now) {
-  const bool keep = phrase == ITERATE_KIT_ANNOUNCEMENT_HELLO || phrase == ITERATE_KIT_ANNOUNCEMENT_CALL_ENDED;
-  int16_t *pcm = runtime.status_voice.kept[phrase];
-  size_t samples = runtime.status_voice.kept_samples[phrase];
-  const int64_t started_us = esp_timer_get_time();
-  if (pcm == NULL) {
-    samples = iterate_kit_tinyvoice_prepare(
-        &runtime.status_voice.synth, iterate_kit_announcement_script(phrase),
-        runtime.status_voice.tune);
-    pcm = samples == 0U ? NULL
-                        : heap_caps_malloc(samples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (pcm == NULL) {
-      ESP_LOGE(tag, "status voice: no room to render \"%s\" (%u samples)",
-               iterate_kit_announcement_text(phrase), (unsigned)samples);
-      return;
-    }
-    iterate_kit_tinyvoice_render(&runtime.status_voice.synth, pcm);
-    /* As loud as this board's speech level. */
-    int32_t peak = 1;
-    for (size_t i = 0; i < samples; i++) peak = pcm[i] > peak ? pcm[i] : -pcm[i] > peak ? -pcm[i] : peak;
-    const int32_t target = runtime.facts->clip_peak != 0U ? runtime.facts->clip_peak : STATUS_VOICE_DEFAULT_PEAK;
-    for (size_t i = 0; i < samples; i++) pcm[i] = (int16_t)((int32_t)pcm[i] * target / peak);
-    if (keep) {
-      runtime.status_voice.kept[phrase] = pcm;
-      runtime.status_voice.kept_samples[phrase] = samples;
-    } else {
-      runtime.status_voice.status = pcm;
-    }
-  }
-  runtime.board->play_clip(runtime.board_context, pcm, samples);
-  runtime.status_voice.speaker_raised = true;
-  runtime.status_voice.busy_until_ms =
-      now + samples * 1000U / ITERATE_KIT_TINYVOICE_SAMPLE_RATE_HZ + STATUS_VOICE_TAIL_MS;
-  ESP_LOGI(
-      tag, "status voice: \"%s\" (%u ms, ready in %u ms)", iterate_kit_announcement_text(phrase),
-      (unsigned)(samples * 1000U / ITERATE_KIT_TINYVOICE_SAMPLE_RATE_HZ),
-      (unsigned)((esp_timer_get_time() - started_us) / 1000));
+  (void)now;
+  ESP_LOGI(tag, "status prompt: \"%s\"", iterate_kit_announcement_text(phrase));
 }
 
-/*
- * One pass: tell the announcer what happened, and say what it asks for when
- * the speaker is free. `started` is this pass's session start, if any, as the
- * board's controls made it (`wake_word`: the wake word made it).
- */
 static void status_voice_step(bool started, bool wake_word) {
   const uint64_t now = now_ms(NULL);
   const bool speaker_free = now >= runtime.status_voice.busy_until_ms;
-  /* The board chose chime or no chime for this start by the promise it last saw. */
   const bool answered = started && (wake_word ? runtime.view.voice_answers_wake_word
                                               : runtime.view.voice_answers_press);
   runtime.view.voice_answers_wake_word =
       runtime.status_voice.enabled && iterate_kit_announcer_answers(true, runtime.view.api_ready, speaker_free);
   runtime.view.voice_answers_press =
       runtime.status_voice.enabled && iterate_kit_announcer_answers(false, runtime.view.api_ready, speaker_free);
-  /* "Call ended." waits for the speaker if a phrase is still playing; a muted board keeps quiet. */
   const bool in_session = runtime.view.wants_call || runtime.view.call_active;
   const bool call_ended =
       runtime.status_voice.was_in_session && !in_session && !runtime.intent.microphone_muted;
   runtime.status_voice.was_in_session = in_session;
   if (!runtime.status_voice.enabled) return;
-  if (speaker_free && runtime.status_voice.status != NULL) {
-    heap_caps_free(runtime.status_voice.status);
-    runtime.status_voice.status = NULL;
-  }
   if (speaker_free && runtime.status_voice.speaker_raised && !runtime.view.wants_call &&
       !runtime.view.call_active) {
-    /* What an idle answer path would say: a gated amplifier can go back down. */
     board_phase(ITERATE_KIT_VOICE_PHASE_QUIET);
     runtime.status_voice.speaker_raised = false;
   }
@@ -2475,10 +2370,6 @@ static void status_voice_step(bool started, bool wake_word) {
       .call_ended = call_ended,
   };
   iterate_kit_announcer_step(&runtime.status_voice.announcer, &input);
-  /*
-   * Nothing starts during a call: a clip holds the speaker, and an answer's
-   * frames would fail behind it. Whatever was due is dropped, not saved.
-   */
   if (runtime.view.call_active) {
     (void)iterate_kit_announcer_take(&runtime.status_voice.announcer);
     return;
@@ -2498,7 +2389,6 @@ bool iterate_kit_voice_loop_init(
     return false;
   }
   /* PSRAM BSS is zeroed at boot; pointer initializers belong here. */
-  runtime.voice_stream = &runtime.voice_stream_storage;
   atomic_store_explicit(
       &runtime.speaker_answer_done_generation, UINT32_MAX, memory_order_release);
   runtime.board = ops;
@@ -2593,7 +2483,12 @@ bool iterate_kit_voice_loop_init(
    */
   runtime.speaker_queue = xQueueCreateWithCaps(
       SPEAKER_QUEUE_DEPTH, sizeof(struct speaker_frame), MALLOC_CAP_SPIRAM);
-  if (runtime.mic_queue == NULL || runtime.speaker_queue == NULL) {
+  runtime.webrtc_rx_queue = xQueueCreateWithCaps(
+      32U, FRAME_BYTES, MALLOC_CAP_SPIRAM);
+  runtime.webrtc_sdp_queue = xQueueCreateWithCaps(
+      2U, sizeof(struct webrtc_local_sdp_msg), MALLOC_CAP_SPIRAM);
+  if (runtime.mic_queue == NULL || runtime.speaker_queue == NULL ||
+      runtime.webrtc_rx_queue == NULL || runtime.webrtc_sdp_queue == NULL) {
     park_with_fault("audio buffer allocation failed");
   }
   if (!initialise_rings() || !initialise_connection()) {
@@ -2722,9 +2617,7 @@ void iterate_kit_voice_loop_step(void) {
       const bool api_ready =
           transport.state == ITERATE_KIT_ITX_READY &&
           runtime.connection.state == ITERATE_KIT_ITX_CONNECTION_READY;
-      const bool stream_ready =
-          runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY &&
-          runtime.voice_stream_generation == runtime.connection.generation;
+      const bool stream_ready = device_bound();
       const bool ready = api_ready &&
                          (!runtime.view.call_active || stream_ready);
       /* An idle device needs only its mounted project; the voice stream is
@@ -2761,8 +2654,7 @@ void iterate_kit_voice_loop_step(void) {
       ESP_LOGI(tag, "control: ending call");
     }
     const bool session_started = runtime.intent.start_call && !runtime.intent.microphone_muted &&
-                                 !runtime.voice_stream->call_active &&
-                                 runtime.pending_terminal_count < TERMINAL_PENDING_CAPACITY;
+                                 !runtime.view.call_active;
     if (session_started) {
       runtime.view.wants_call = true;
       ESP_LOGI(tag, "control: starting call");
@@ -2831,20 +2723,23 @@ void iterate_kit_voice_loop_step(void) {
             metrics.last_application_capnweb_status,
             capnweb_status_name(metrics.last_application_capnweb_status));
       }
+      if (transport.state == ITERATE_KIT_ITX_WEBSOCKET_CONNECTING &&
+          runtime.boot_to_ws_ms == 0U) {
+        runtime.boot_to_ws_ms = (uint32_t)now_ms(NULL);
+      }
       if (transport.state == ITERATE_KIT_ITX_READY) {
+        if (runtime.boot_to_ready_ms == 0U) {
+          runtime.boot_to_ready_ms = (uint32_t)now_ms(NULL);
+        }
         /* The socket is up, so DNS and UDP work: a good moment to ask what
          * time it is. Once, and never blocking on the answer. */
         start_clock_once();
       }
       if (transport.state == ITERATE_KIT_ITX_FAILED) {
         struct iterate_kit_itx_transport_metrics metrics;
-        /*
-         * The reason, on the screen. Whether the screen SAYS offline is decided
-         * by the published link flag rather than here — nine other places set
-         * the UI state, and a one-shot "offline" survived only until the next of
-         * them ran.
-         */
-        runtime.view.status = (iterate_kit_voice_stream_failure_name(runtime.voice_stream->failure));
+        runtime.view.status = runtime.call_signal.last_error[0]
+            ? runtime.call_signal.last_error
+            : "offline";
         iterate_kit_itx_transport_metrics(&transport, &metrics);
         ESP_LOGE(
             tag,
@@ -2872,7 +2767,7 @@ void iterate_kit_voice_loop_step(void) {
 
     /* Each activation has one bounded opening deadline and one capture FIFO. */
     if (runtime.opening_started_at_ms != 0U &&
-        !runtime.voice_stream->call_active &&
+        !runtime.view.call_active &&
         iterate_kit_voice_elapsed_ms(now, runtime.opening_started_at_ms) >=
             OPENING_DEADLINE_MS) {
       end_local_activation("opening-timeout", "opening timed out");
@@ -3058,65 +2953,9 @@ void iterate_kit_voice_loop_step(void) {
       }
     }
 
-    /*
-     * A FAILED VOICE_STREAM IS NOT A RESTING STATE.
-     *
-     * `fail()` latches, and the only thing that re-mounts is a CONNECTION
-     * generation change — so a mount that failed while the transport stayed
-     * perfectly ready sat failed forever. Measured on the HA Voice PE:
-     * voice_stream=failed, failure=open-call, transport=ready, pings frozen at 0,
-     * every later call request ignored, until the 180-second liveness watchdog
-     * restarted the whole chip. Three minutes of a device that answers nothing
-     * and then reboots, from one transient refusal.
-     *
-     * Re-mounting is the same work the connection-generation path does, so it
-     * is asked for the same way: forget which generation we mounted, and the
-     * block below builds a new one. Backed off, because a mount that fails
-     * every time must not become a spin.
-     */
-    if (runtime.connection.state == ITERATE_KIT_ITX_CONNECTION_READY) {
-      static struct iterate_kit_retry_gate remount_gate;
-      static bool remount_gate_ready;
-      if (!remount_gate_ready) {
-        remount_gate_ready =
-            iterate_kit_retry_gate_init(
-                &remount_gate,
-                (uint32_t)ITERATE_KIT_VOICE_REMOUNT_RETRY_MS,
-                (uint32_t)ITERATE_KIT_VOICE_REMOUNT_RETRY_MAX_MS) ==
-            ITERATE_KIT_OK;
-      }
-      /*
-       * RECOVERY HAS TO CLEAR THE BACKOFF, or the backoff outlives the fault.
-       *
-       * This gate was only ever deferred. Five transient failures — an
-       * access-point blip in the first minute will do it — walked the delay
-       * 2s, 4s, 8s, 16s, 30s and left it there for the rest of the boot, so a
-       * board that had been perfectly healthy for an hour still took thirty
-       * seconds to notice the next failed mount. A mount that reached READY
-       * is the evidence the gate exists to wait for, and it is the same
-       * signal both transport gates already reset themselves on.
-       */
-      if (runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY) {
-        iterate_kit_retry_gate_reset(&remount_gate);
-      } else if (
-          runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_FAILED &&
-          remount_gate_ready &&
-          iterate_kit_retry_gate_ready(&remount_gate, (int64_t)now * 1000)) {
-        iterate_kit_retry_gate_defer(&remount_gate, (int64_t)now * 1000);
-        ESP_LOGW(
-            tag,
-            "voice_stream failed (%s) with a ready connection — re-mounting",
-            iterate_kit_voice_stream_failure_name(runtime.voice_stream->failure));
-        (void)iterate_kit_voice_stream_close(runtime.voice_stream);
-        runtime.voice_stream_generation = 0U;
-      }
-    }
-
     if (transport.state == ITERATE_KIT_ITX_READY &&
         runtime.connection.state == ITERATE_KIT_ITX_CONNECTION_READY) {
       struct iterate_kit_spsc_ring_metrics outbox_metrics;
-      iterate_kit_spsc_ring_metrics(&runtime.control_outbox, &outbox_metrics);
-      flush_pending_terminal(CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots);
       iterate_kit_spsc_ring_metrics(&runtime.control_outbox, &outbox_metrics);
       if (CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots >= 6U) {
         start_device_provisioning();
@@ -3125,279 +2964,53 @@ void iterate_kit_voice_loop_step(void) {
       }
     }
 
-    iterate_kit_voice_stream_update(runtime.voice_stream);
-    if (runtime.voice_stream->state != runtime.last_voice_stream_state) {
-      ESP_LOGI(
-          tag,
-          "stream state=%s failure=%s",
-          iterate_kit_voice_stream_state_name(runtime.voice_stream->state),
-          iterate_kit_voice_stream_failure_name(runtime.voice_stream->failure));
-      runtime.last_voice_stream_state = runtime.voice_stream->state;
-      if (runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY) {
-        runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_IDLE;
-        /*
-         * NOTHING. The menu's headline is the path and its context line already
-         * carries the connection state, so "ready" here was the same word twice
-         * on adjacent rows. The status line is for transients — "reconnecting",
-         * "call ended" — and being empty is the honest steady state.
-         */
-        runtime.view.status = ("");
-      } else if (runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_FAILED) {
-        /* A retry keeps the local activation and its FIFO intact. */
-        runtime.view.call_active = (false);
-        runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_CONNECTING;
-        runtime.view.status = (iterate_kit_voice_stream_failure_name(runtime.voice_stream->failure));
+    iterate_kit_call_signal_update(&runtime.call_signal);
+    /* Drain local WebRTC SDPs (offer/renegotiation answer) on the Cap'n Web owner task. */
+    {
+      while (runtime.webrtc_sdp_queue != NULL &&
+             xQueueReceive(runtime.webrtc_sdp_queue, &webrtc_sdp_rx_scratch, 0) == pdTRUE) {
+        if (webrtc_sdp_rx_scratch.is_offer) {
+          (void)iterate_kit_call_signal_publish(
+              &runtime.call_signal, webrtc_sdp_rx_scratch.mid, webrtc_sdp_rx_scratch.sdp);
+        } else {
+          (void)iterate_kit_call_signal_renegotiate(
+              &runtime.call_signal, webrtc_sdp_rx_scratch.sdp);
+        }
       }
     }
-
-    if (runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY &&
-        transport.state == ITERATE_KIT_ITX_READY &&
-        runtime.voice_stream_generation == runtime.connection.generation) {
-      /*
-       * EVERY producer gates on outbox headroom: exhaustion is
-       * SESSION-FATAL in this peer (finish_message terminalizes on
-       * backpressure), and the measured drain is only ~25-50 messages/s.
-       * Mic frames flush every MIC_FLUSH_MS (about 20 pushes/s) in steady
-       * state, up to MIC_FRAMES_PER_APPEND frames per append; a backlog
-       * flushes every step. Frames are skipped without headroom — the
-       * freshest-wins mic queue makes that loss honest.
-       */
-      struct iterate_kit_spsc_ring_metrics outbox_metrics;
-      iterate_kit_spsc_ring_metrics(&runtime.control_outbox, &outbox_metrics);
-      const size_t outbox_free =
-          CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots;
-      static struct mic_frame frame_storage[MIC_FRAMES_PER_APPEND];
-      static int16_t pcm_storage[MIC_FRAMES_PER_APPEND][FRAME_SAMPLES];
-      static bool call_active_shown;
-
-      /*
-       * One intent path for both sources: a physical press and
-       * conversation.start()/end() reach the same two edges, so remote and
-       * local control cannot disagree about what the device is doing.
-       */
-      const bool wants_call = runtime.view.wants_call;
-      /*
-       * SILENCE ONLY COUNTS ONCE SOMETHING IS EXPECTED. The downlink watchdog
-       * below measures time since the last delivered batch, and nothing is
-       * delivered before a call exists — so a device that had been idle for
-       * more than ten seconds recycled its connection the instant somebody
-       * asked for a call, adding a whole reconnection to the wait. Restart
-       * the clock at the moment the expectation starts.
-       */
-      {
-        static bool wanted_previously;
-        if (wants_call && !wanted_previously) runtime.voice_stream->last_batch_ms = now;
-        wanted_previously = wants_call;
+    /* Drain decoded remote WebRTC PCM frames into the shared speaker playout queue. */
+    {
+      static int16_t rx_pcm[FRAME_SAMPLES];
+      while (runtime.webrtc_rx_queue != NULL &&
+             xQueueReceive(runtime.webrtc_rx_queue, rx_pcm, 0) == pdTRUE) {
+        on_speaker_pcm(NULL, (const uint8_t *)rx_pcm, FRAME_BYTES);
       }
-      /*
-       * THERE IS DELIBERATELY NO BRIDGE-SILENCE WATCHDOG. The bridge can stop
-       * without appending the call-ended that would say so, but no
-       * bridge-sourced event arrives while nobody is speaking, so twenty
-       * seconds of a person thinking is indistinguishable from a dead bridge —
-       * such a watchdog would drop a live call on every thoughtful pause.
-       * `bridgeAgeMs` reports the age; the downlink deadline below acts on
-       * silence only while traffic is owed, and its remedy (recycle the
-       * connection, keep the call) is the gentler one.
-       */
-
-      /*
-       * THE DOWNLINK WATCHDOG. Silence is evidence only while traffic is owed —
-       * a wanted call not yet accepted, or an answer begun whose
-       * `lastFrameOfAnswer` has not come
-       * (iterate_kit_voice_stream_downlink_expected) — since the facet drops
-       * idle silence and an accepted call with nothing owed delivers nothing.
-       * Ten seconds of nothing in either state is a dead stream: recycle the
-       * connection (make-before-break, one round trip); three recycles that
-       * change nothing mean the session under it is broken, so replace it —
-       * and the call under that session ends with it (the rule above).
-       */
-      if (wants_call && runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY &&
-          runtime.voice_stream->subscription != NULL &&
-          iterate_kit_voice_stream_downlink_expected(runtime.voice_stream) &&
-          runtime.voice_stream->previous_subscription == NULL && outbox_free >= 4U &&
-          runtime.voice_stream->last_batch_ms != 0U &&
-          iterate_kit_voice_elapsed_ms(now, runtime.voice_stream->last_batch_ms) > DOWNLINK_SILENCE_MS) {
-        ++runtime.downlink_recycles;
-        if (runtime.downlink_recycles_running >= 3U) {
-          ESP_LOGE(
-              tag,
-              "downlink still dead after 3 recycles — replacing the session");
-          runtime.downlink_recycles_running = 0U;
-          iterate_kit_itx_transport_request_restart(&transport);
-        } else {
-          ++runtime.downlink_recycles_running;
-          ESP_LOGW(
-              tag,
-              "nothing delivered for %us with a call wanted — recycling the "
-              "connection (%u)",
-              (unsigned int)(DOWNLINK_SILENCE_MS / 1000U),
-              (unsigned int)runtime.downlink_recycles_running);
-          /*
-           * Stamp the deadline forward NOW. The recycle is asynchronous and
-           * this poll runs 200 times a second; without it every iteration
-           * until the successor resolves would open another connection.
-           */
-          runtime.voice_stream->last_batch_ms = now;
-          for (size_t slot = 0U; slot < 4U; ++slot) {
-            if (iterate_kit_stream_subscription_reclaimable(&runtime.subscriptions[slot])) {
-              const enum capnweb_status status = iterate_kit_voice_stream_recycle_subscription(
-                  runtime.voice_stream, &runtime.subscriptions[slot]);
-              if (status != CAPNWEB_OK) ESP_LOGE(tag, "subscription recycle failed: %d", status);
-              break;
-            }
+    }
+    /* Confirm published mic & push captured mic frames over WebRTC Opus when connected. */
+    {
+      const iterate_kit_webrtc_state_t ws =
+          (iterate_kit_webrtc_state_t)atomic_load_explicit(&runtime.webrtc_pub_state, memory_order_acquire);
+      if (runtime.webrtc_pub != NULL && ws == ITERATE_KIT_WEBRTC_STATE_CONNECTED) {
+        (void)iterate_kit_call_signal_confirm(&runtime.call_signal);
+        if (!runtime.view.call_active) {
+          runtime.view.call_active = true;
+          runtime.opening_outcome = OPENING_ACCEPTED;
+          runtime.opening_started_at_ms = 0U;
+          if (runtime.activation_started_at_ms != 0U &&
+              runtime.press_to_accepted_ms == 0U) {
+            runtime.press_to_accepted_ms = (uint32_t)iterate_kit_voice_elapsed_ms(
+                now, runtime.activation_started_at_ms);
           }
+          runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
+          runtime.view.status = "";
         }
-      }
-      /* Any delivery at all means the stream recovered; forget the escalation. */
-      if (runtime.downlink_recycles_running > 0U &&
-          runtime.voice_stream->batches_on_connection > 0U) {
-        runtime.downlink_recycles_running = 0U;
-      }
-
-      if (wants_call && runtime.voice_stream->call_active &&
-          outbox_free >= 3U) {
-        (void)iterate_kit_voice_stream_keepalive_if_due(runtime.voice_stream);
-      }
-      if (runtime.voice_stream->call_active &&
-          runtime.voice_stream->call_active != call_active_shown) {
-        runtime.playout.stats.margin_min_ms = 0U;
-        runtime.playout.stats.writes = 0U;
-      }
-      if (runtime.voice_stream->call_active != call_active_shown) {
-        call_active_shown = runtime.voice_stream->call_active;
-        runtime.view.call_active = (call_active_shown);
-        /*
-         * Belt to on_control's braces: a call forgotten for lost liveness
-         * never sends CALL_ENDED, and the envelope mouth must not stay gated
-         * on a call that no longer exists. Idempotent when on_control already
-         * flipped it.
-         */
-        if (call_active_shown) {
-          /*
-           * Display only. Emptying the speaker for a new call lives in
-           * on_control's CALL_ACCEPTED branch, on the receive path the audio
-           * arrives on — this observation runs later and could follow the
-           * call's first frame.
-           */
-          runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_IDLE;
-          runtime.view.status = "ready";
-        }
-      }
-
-      {
-        const size_t queued = uxQueueMessagesWaiting(runtime.mic_queue);
-        const bool discarding = atomic_load_explicit(
-            &runtime.capture_discard_requested, memory_order_acquire);
-        /*
-         * A MICROPHONE THAT CANNOT DRAIN INTO A LIVE CALL IS A DEAD STREAM,
-         * and the device is the only one who can tell: the appends are
-         * one-way, so nothing upstream ever refuses them — they just
-         * vanish. Measured 2026-08-19 16:07 after a DO storage reset: the
-         * call dialled fine, capture ran, the queue filled and rolled
-         * (micDropped 217), and the person's opening sentence aged out of
-         * the mic buffer during the ~60 s the watchdog took to notice.
-         * Half a queue with no headroom for three seconds is not
-         * backpressure, it is the jam — restart the transport now.
-         */
-        {
-          static uint64_t drain_jammed_since;
-          const bool jammed = runtime.view.wants_call &&
-              runtime.voice_stream->call_active &&
-              queued >= (size_t)(MIC_QUEUE_DEPTH / 2) &&
-              outbox_free < (size_t)MIC_OUTBOX_RESERVE;
-          if (!jammed) {
-            drain_jammed_since = 0U;
-          } else if (drain_jammed_since == 0U) {
-            drain_jammed_since = now;
-          } else if (
-              iterate_kit_voice_elapsed_ms(now, drain_jammed_since) > 3000U) {
-            ESP_LOGW(
-                tag, "mic backlog with no outbox drain — restarting transport");
-            runtime.view.status = ("re-registering");
-            iterate_kit_itx_transport_request_restart(&transport);
-            drain_jammed_since = 0U;
+        struct mic_frame mic_f;
+        while (xQueueReceive(runtime.mic_queue, &mic_f, 0) == pdTRUE) {
+          (void)iterate_kit_webrtc_send_pcm(runtime.webrtc_pub, mic_f.samples, FRAME_SAMPLES);
+          if (runtime.activation_started_at_ms != 0U &&
+              runtime.first_mic_append_at_ms == 0U) {
+            runtime.first_mic_append_at_ms = now;
           }
-        }
-        /*
-         * THE FLUSH RUNS ON THE CLOCK (MIC_FLUSH_MS), NOT ON A FRAME COUNT.
-         * Whatever has been captured since the last flush goes out as one
-         * event the moment the interval is up — a count-based batch held the
-         * first frame hostage to the last, 80 ms of mic latency at four
-         * frames, and made the four-frame lump the unit of work the stream's
-         * thread had to digest at once. A backlog (the outbox was short, the
-         * cap is MIC_FRAMES_PER_APPEND frames per event) sends at once.
-         */
-        /*
-         * Frames flow as soon as the press is out, never waiting for an
-         * answer; the relay holds them while it dials.
-         */
-        size_t take = iterate_kit_microphone_flush_frames(
-            discarding ? 0U : queued,
-            runtime.view.wants_call,
-            runtime.mic_flushed_at_ms, now);
-        if (take != 0U &&
-            runtime.voice_stream->state == ITERATE_KIT_VOICE_STREAM_READY &&
-            runtime.call_started_sent &&
-            outbox_free >= (size_t)MIC_OUTBOX_RESERVE) {
-          /*
-           * The stamp only advances on a flush that was actually sent, so a
-           * moment of outbox backpressure delays the speech a beat instead of
-           * dropping it — the mic queue is the right place to absorb this.
-           */
-          size_t index;
-          for (index = 0U; index < take; ++index) {
-            (void)xQueueReceive(runtime.mic_queue, &frame_storage[index], 0);
-            memcpy(pcm_storage[index], frame_storage[index].samples,
-                   sizeof(pcm_storage[index]));
-          }
-          /* `struct mic_frame` is exactly its samples, so the popped run is
-           * one contiguous stretch of PCM. */
-          if (iterate_kit_voice_stream_append_frames(
-              runtime.voice_stream,
-              (const uint8_t *)pcm_storage,
-              take,
-              sizeof(frame_storage[0].samples),
-              runtime.activation) == CAPNWEB_OK) {
-            runtime.mic_flushed_at_ms = now;
-            if (runtime.activation_started_at_ms != 0U &&
-                runtime.first_mic_append_at_ms == 0U) {
-                runtime.first_mic_append_at_ms = now;
-            }
-          } else {
-            end_local_activation(
-                "microphone-append-failed", "microphone append failed");
-            ESP_LOGE(tag, "microphone append failed");
-          }
-        }
-      }
-      /* Emit live playout counters while a call is active and briefly after. */
-      if (runtime.view.wants_call || runtime.voice_stream->call_active ||
-          iterate_kit_voice_elapsed_ms(now, runtime.last_pulse_ms) < 3000U) {
-        if (iterate_kit_voice_elapsed_ms(now, runtime.last_pulse_ms) >= 1000U) {
-          struct iterate_kit_itx_transport_metrics pulse;
-          iterate_kit_itx_transport_metrics(&transport, &pulse);
-          runtime.last_pulse_ms = now;
-          ESP_LOGI(
-              tag,
-              "pulse loops=%" PRIu32 " outbox=%u/%u inPub=%" PRIu32
-              " inCon=%" PRIu32 " sent=%" PRIu32 " frames=%" PRIu32
-              " | batches=%" PRIu32 " rx=%" PRIu32 " bad=%" PRIu32
-              " played=%" PRIu32 " conceal=%" PRIu32 " under=%" PRIu32
-              " ringMs=%u",
-              runtime.loop_count,
-              (unsigned int)outbox_metrics.current_slots,
-              (unsigned int)CONTROL_OUTBOX_SLOTS,
-              pulse.control_inbox.messages_published,
-              pulse.control_inbox.messages_consumed,
-              pulse.control_messages_sent,
-              runtime.voice_stream->frames_sent,
-              runtime.voice_stream->batches_on_connection,
-              runtime.voice_stream->spk_frames_received,
-              runtime.voice_stream->spk_decode_failures,
-              runtime.playout.stats.frames_played,
-              runtime.playout.stats.conceal_frames,
-              runtime.speaker_underruns,
-              (unsigned int)(speaker_queued_bytes() / 32U));
         }
       }
     }

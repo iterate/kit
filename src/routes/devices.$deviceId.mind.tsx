@@ -30,9 +30,9 @@ import { newestFirmware } from "../firmware/releases.ts";
  * into the board with the firmware. Nothing here goes through Kit's Worker, which has no session
  * for a mind.
  *
- * The mind must already run voice: its config installs `@iterate-com/voice` (`installVoice`) and
- * holds an OpenAI key. The board provisions its own two voice contexts when it connects
- * (`itx.voice.ensureVoiceDevice`), so there is nothing to prepare from here.
+ * The mind must have `media`, `call`, and a voice AI facet (e.g. `voice-openai`) enabled on
+ * `/agents/main` (from `@repos/stdlib/media`). The board joins calls directly over WebRTC Opus
+ * through Cloudflare Realtime SFU, so there is nothing to prepare from here.
  */
 export const Route = createFileRoute("/devices/$deviceId/mind")({
   ssr: false,

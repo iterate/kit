@@ -1,6 +1,8 @@
 set(ITERATE_KIT_CORE_SOURCES
   src/announcer.c
+  src/base64.c
   src/button.c
+  src/call_signal.c
   src/configuration.c
   src/conversation_lights.c
   src/conversation_overlay.c
@@ -19,7 +21,6 @@ set(ITERATE_KIT_CORE_SOURCES
   src/touch_tap.c
   src/voice_playback_clock.c
   src/voice_playout.c
-  src/voice_stream.c
   src/websocket_client.c
   src/websocket_frame_reader.c
   src/websocket_frame_writer.c

@@ -5,7 +5,6 @@
  */
 
 #include "iterate/kit/announcer.h"
-#include "iterate/kit/tinyvoice.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -171,15 +170,9 @@ static void a_call_that_ended_is_not_announced_into_the_next_one(void) {
 }
 
 static void every_phrase_can_be_said_and_sung(void) {
-  static struct iterate_kit_tinyvoice voice;
   for (int i = ITERATE_KIT_ANNOUNCEMENT_NONE + 1; i < ITERATE_KIT_ANNOUNCEMENT_COUNT; i++) {
     const enum iterate_kit_announcement announcement = (enum iterate_kit_announcement)i;
     assert(iterate_kit_announcement_text(announcement)[0] != '\0');
-    for (int tune = ITERATE_KIT_TINYVOICE_SPOKEN; tune <= ITERATE_KIT_TINYVOICE_LASS_OF_AUGHRIM; tune++) {
-      assert(iterate_kit_tinyvoice_prepare(
-                 &voice, iterate_kit_announcement_script(announcement),
-                 (enum iterate_kit_tinyvoice_tune)tune) > 0U);
-    }
   }
 }
 

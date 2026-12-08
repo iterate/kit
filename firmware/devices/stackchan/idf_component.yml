@@ -3,5 +3,5 @@ dependencies:
     public: true
     version: ^2.0.11
   # The tuned VOIP AEC engine (DiOS/athena-signal) the processor wraps.
-  espressif/esp-sr: "==2.4.7"
+  espressif/esp-sr: "==2.6.2"
   idf: ">=6.1"

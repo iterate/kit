@@ -7,7 +7,7 @@
  * the first frame in one read, a peer that refuses the key.
  */
 #include "iterate/kit/voice_device_profile.h"
-#include "iterate/kit/voice_stream.h"
+#include "iterate/kit/base64.h"
 #include "iterate/kit/websocket_client.h"
 
 #include <assert.h>

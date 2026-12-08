@@ -39,7 +39,6 @@ add_subdirectory(components/core)
 add_subdirectory(components/audio)
 add_subdirectory(components/capabilities)
 add_subdirectory(components/avatar)
-add_subdirectory(components/tinyvoice)
 # The host build holds the portable components to the standard. A board build
 # cannot: ESP-IDF's libc headers use #include_next, a GCC extension -Wpedantic
 # refuses.
@@ -47,8 +46,7 @@ foreach(component IN ITEMS
     iterate-kit-core
     iterate-kit-audio
     iterate-kit-capabilities
-    iterate-kit-avatar
-    iterate-kit-tinyvoice)
+    iterate-kit-avatar)
   target_compile_options(${component} PRIVATE -Wpedantic)
 endforeach()
 # The host ESP-IDF, then the shared voice loop built against it. Every ESP
