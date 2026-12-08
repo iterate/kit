@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -32,8 +33,8 @@ static void decodes_the_typescript_golden_image(void) {
   assert(strcmp(configuration.project_id, "prj_voice_lab") == 0);
   assert(strcmp(configuration.project_api_key, "itxk_secret") == 0);
   assert(configuration.platform == ITERATE_KIT_CONFIGURATION_PLATFORM_PROJECT);
-  /* 424 bytes before the mind fields; they add a client id and a token. */
-  assert(sizeof(configuration) <= 784U);
+  /* 784 bytes before multi-Wi-Fi; 8 slots add 784 bytes (PSRAM-resident). */
+  assert(sizeof(configuration) <= 1600U);
 }
 
 /*
@@ -294,9 +295,80 @@ static void refuses_mixed_or_half_credentials(void) {
   assert(configuration.oauth_client_id[0] == '\0');
 }
 
+static size_t append_raw_field(
+    uint8_t *image, size_t size, uint8_t tag, const uint8_t *value, size_t length) {
+  uint32_t payload;
+  uint32_t crc = UINT32_C(0xffffffff);
+  image[size] = tag;
+  image[size + 1U] = (uint8_t)length;
+  image[size + 2U] = (uint8_t)(length >> 8U);
+  memcpy(image + size + 3U, value, length);
+  size += 3U + length;
+  payload = (uint32_t)(size - ITERATE_KIT_CONFIGURATION_HEADER_SIZE);
+  image[8] = (uint8_t)payload;
+  image[9] = (uint8_t)(payload >> 8U);
+  image[10] = (uint8_t)(payload >> 16U);
+  image[11] = (uint8_t)(payload >> 24U);
+  for (size_t index = ITERATE_KIT_CONFIGURATION_HEADER_SIZE; index < size; ++index) {
+    crc ^= image[index];
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc >> 1U) ^ ((crc & 1U) != 0U ? UINT32_C(0xedb88320) : 0U);
+  }
+  crc ^= UINT32_C(0xffffffff);
+  image[12] = (uint8_t)crc;
+  image[13] = (uint8_t)(crc >> 8U);
+  image[14] = (uint8_t)(crc >> 16U);
+  image[15] = (uint8_t)(crc >> 24U);
+  return size;
+}
+
+static size_t append_wifi_network(
+    uint8_t *image, size_t size, const char *ssid, const char *password) {
+  uint8_t packed[1U + 32U + 64U];
+  const size_t ssid_len = strlen(ssid);
+  const size_t pass_len = strlen(password);
+  packed[0] = (uint8_t)ssid_len;
+  memcpy(packed + 1U, ssid, ssid_len);
+  memcpy(packed + 1U + ssid_len, password, pass_len);
+  return append_raw_field(image, size, 9, packed, 1U + ssid_len + pass_len);
+}
+
+static void decodes_multiple_wifi_slots_and_enforces_limit(void) {
+  uint8_t image[2048];
+  struct iterate_kit_configuration configuration;
+  size_t size = sizeof(iterate_kit_test_mind_configuration_image);
+  memcpy(image, iterate_kit_test_mind_configuration_image, size);
+  size = append_wifi_network(image, size, "mispwoso-iot", "thanksforallthedevices");
+  size = append_wifi_network(image, size, "cafe-open", "");
+  assert(iterate_kit_configuration_decode(&configuration, image, size) ==
+         ITERATE_KIT_CONFIGURATION_OK);
+  assert(configuration.wifi_network_count == 3U);
+  assert(strcmp(configuration.wifi_networks[0].ssid, "studio") == 0);
+  assert(strcmp(configuration.wifi_networks[0].password, "correct horse battery staple") == 0);
+  assert(strcmp(configuration.wifi_networks[1].ssid, "mispwoso-iot") == 0);
+  assert(strcmp(configuration.wifi_networks[1].password, "thanksforallthedevices") == 0);
+  assert(strcmp(configuration.wifi_networks[2].ssid, "cafe-open") == 0);
+  assert(strcmp(configuration.wifi_networks[2].password, "") == 0);
+
+  /* Fill up to ITERATE_KIT_WIFI_MAX_NETWORKS (8 total), then overflow with a 9th. */
+  for (int i = 3; i < ITERATE_KIT_WIFI_MAX_NETWORKS; ++i) {
+    char name[16];
+    snprintf(name, sizeof(name), "travel-%d", i);
+    size = append_wifi_network(image, size, name, "password1234");
+  }
+  assert(iterate_kit_configuration_decode(&configuration, image, size) ==
+         ITERATE_KIT_CONFIGURATION_OK);
+  assert(configuration.wifi_network_count == ITERATE_KIT_WIFI_MAX_NETWORKS);
+
+  size = append_wifi_network(image, size, "too-many", "password1234");
+  assert(iterate_kit_configuration_decode(&configuration, image, size) ==
+         ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+}
+
 int main(void) {
   decodes_the_typescript_mind_image();
   refuses_mixed_or_half_credentials();
+  decodes_multiple_wifi_slots_and_enforces_limit();
   decodes_the_typescript_golden_image();
   decodes_the_status_voice_and_defaults_what_it_does_not_know();
   decodes_the_flashed_image_with_an_unprefixed_project_and_a_full_length_key();

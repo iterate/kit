@@ -144,6 +144,9 @@ iterate_kit_add_test(iterate-kit-health-fields-test health_fields_test.c
 
 iterate_kit_add_test(iterate-kit-health-test health_test.c
   LINK iterate-kit-capabilities)
+iterate_kit_add_test(iterate-kit-conversation-capability-test
+  conversation_capability_test.c
+  LINK iterate-kit-capabilities)
 
 iterate_kit_add_test(iterate-kit-system-update-test system_update_test.c
   LINK iterate-kit-capabilities)

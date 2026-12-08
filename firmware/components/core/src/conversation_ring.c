@@ -3,17 +3,23 @@
 #include <math.h>
 #include <stddef.h>
 
-/* An eight-octave display range, with a fixed codec-noise floor. This is a
- * visual scale, not VAD or an adaptive gain control. */
+/* An eight-octave display range, with a fixed codec-noise floor just above
+ * quiet room ambient (~60-90) so speech pulses vividly while silence stays calm. */
 static float audio_level(uint32_t peak) {
-  if (peak <= 128U) return 0.0f;
-  if (peak >= 32768U) return 1.0f;
-  return log2f((float)peak / 128.0f) / 8.0f;
+  if (peak <= 96U) return 0.0f;
+  if (peak >= 24576U) return 1.0f;
+  return log2f((float)peak / 96.0f) / 8.0f;
 }
 
 static float follow(float value, float target, float elapsed_ms) {
-  const float time_ms = target > value ? 45.0f : 320.0f;
+  const float time_ms = target > value ? 35.0f : 260.0f;
   return value + (target - value) * (elapsed_ms / (time_ms + elapsed_ms));
+}
+
+static uint8_t clamp_u8(float value) {
+  if (value <= 0.0f) return 0U;
+  if (value >= 255.0f) return 255U;
+  return (uint8_t)(value + 0.5f);
 }
 
 void iterate_kit_conversation_ring_animate(
@@ -36,9 +42,21 @@ void iterate_kit_conversation_ring_animate(
     animation->presence = 0.0f;
     struct iterate_kit_rgb8 colour = {0U, 0U, 0U};
     if (state != NULL) {
-      if (state->media_failed) colour = (struct iterate_kit_rgb8){18U, 1U, 0U};
-      else if (state->microphone_muted) colour = (struct iterate_kit_rgb8){5U, 0U, 0U};
-      else colour = (struct iterate_kit_rgb8){14U, 0U, 10U};
+      if (state->media_failed) {
+        /* 5) Terminal error: unmistakable 1 Hz crimson pulse (distinct from
+         * steady dim red hardware mic mute). */
+        const float err_phase = (float)(now_ms % 1000U) * (6.2831853f / 1000.0f);
+        const float pulse = 0.5f - 0.5f * cosf(err_phase);
+        colour = (struct iterate_kit_rgb8){
+          clamp_u8(10.0f + 28.0f * pulse),
+          clamp_u8(1.0f * pulse),
+          0U,
+        };
+      } else if (state->microphone_muted) {
+        colour = (struct iterate_kit_rgb8){5U, 0U, 0U};
+      } else {
+        colour = (struct iterate_kit_rgb8){14U, 0U, 10U};
+      }
     }
     for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) pixels[i] = colour;
     return;
@@ -47,7 +65,39 @@ void iterate_kit_conversation_ring_animate(
   const bool listening = state->microphone_listening;
   const bool active = listening || state->conversation_active;
   const bool ready = state->network == ITERATE_KIT_NETWORK_CONNECTED &&
-      state->media_ready && state->reach >= ITERATE_KIT_REACH_STREAM;
+      state->media_ready && state->reach >= ITERATE_KIT_REACH_API;
+
+  /* 1) Booting / connecting to Wi-Fi: warm amber rotating comet.
+   * 2) Connected to Wi-Fi, connecting to iterate: cool cyan/blue rotating comet. */
+  if (!ready && !active) {
+    animation->microphone = 0.0f;
+    animation->speaker = 0.0f;
+    animation->presence = 0.0f;
+    const uint32_t period_ms = state->wifi_connected ? 1400U : 1600U;
+    const float head = (float)(now_ms % period_ms) * (6.2831853f / (float)period_ms);
+    for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
+      const float angle = (float)i * (6.2831853f / 12.0f);
+      const float lobe = 0.5f + 0.5f * cosf(angle - head);
+      const float comet = lobe * lobe * lobe;
+      if (state->wifi_connected) {
+        /* Cool cyan/blue comet: Wi-Fi is up, connecting to iterate. */
+        pixels[i] = (struct iterate_kit_rgb8){
+          clamp_u8(1.0f + 2.0f * comet),
+          clamp_u8(3.0f + 16.0f * comet),
+          clamp_u8(6.0f + 26.0f * comet),
+        };
+      } else {
+        /* Warm amber comet: booting / searching for Wi-Fi. */
+        pixels[i] = (struct iterate_kit_rgb8){
+          clamp_u8(3.0f + 24.0f * comet),
+          clamp_u8(1.0f + 10.0f * comet),
+          0U,
+        };
+      }
+    }
+    return;
+  }
+
   /* Closing capture removes its indication immediately, including its decay.
    * Speaker history is likewise scoped to the current activation. */
   animation->microphone = listening
@@ -57,9 +107,9 @@ void iterate_kit_conversation_ring_animate(
   animation->presence = listening
       ? follow(animation->presence, 1.0f, dt) : 0.0f;
 
-  /* A still, faint white ready ring avoids visible 8-bit shimmer at the very
-   * bottom of a WS2812's range. Only open capture breathes (5 seconds).
-   * Its floor is immediate on capture, including while the call is opening. */
+  /* 3) Connected to iterate (idle): calm, still faint white ring (3,3,3).
+   * 4) On a call & listening: full-ring emerald/sea-green amplitude-reactive
+   *    pulse driven by AEC-cancelled mic pickup, plus blue-violet speaker glow. */
   const float phase = (float)(now_ms % 5000U) * (6.2831853f / 5000.0f);
   const float breath = 0.5f - 0.5f * cosf(phase);
   const float presence = listening && animation->presence < 0.4f
@@ -70,26 +120,30 @@ void iterate_kit_conversation_ring_animate(
 
   for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
     const float angle = (float)i * (6.2831853f / 12.0f);
-    /* Broad opposed pools, not counting bars or chasing individual LEDs.
-     * A little overlap lets simultaneous input/output remain one whole ring. */
+    /* Broad opposed pools plus full-ring mic pulse so speaking lights the
+     * whole ring vividly in emerald/sea-green while keeping direction legible. */
     const float lobe = 0.5f + 0.5f * cosf(angle);
-    const float mic_glow = mic * (0.25f + 0.75f * lobe * lobe);
+    const float mic_glow = mic * (0.55f + 0.45f * lobe * lobe);
     const float speaker_glow = speaker * (0.25f + 0.75f * (1.0f - lobe) * (1.0f - lobe));
-    /* Sea-green input and blue-violet output remain distinct over the white
-     * floor. The first room trial's near-white pair was too hard to tell apart. */
-    float red = base + 3.0f * mic_glow + 15.0f * speaker_glow;
-    float green = base + 25.0f * mic_glow + 9.0f * speaker_glow;
-    float blue = base + 14.0f * mic_glow + 33.0f * speaker_glow;
+    float red = base + 2.0f * mic_glow + 14.0f * speaker_glow;
+    float green = base + 2.0f * presence + 26.0f * mic_glow + 8.0f * speaker_glow;
+    float blue = base + 1.0f * presence + 12.0f * mic_glow + 32.0f * speaker_glow;
     if (!ready) {
-      /* Gentle amber beneath the audio: connection progress must never paint
-       * over capture that is already saving the user's opening words. */
-      const float amber = 2.0f + 2.0f * breath;
-      red += amber;
-      green += amber * 0.35f;
-      if (!active) blue = 0.0f;
+      /* Gentle amber/cyan beneath active capture while call is still connecting. */
+      const float pulse = 2.0f + 2.0f * breath;
+      if (state->wifi_connected) {
+        green += pulse * 0.5f;
+        blue += pulse;
+      } else {
+        red += pulse;
+        green += pulse * 0.35f;
+      }
     }
+    if (red > 48.0f) red = 48.0f;
+    if (green > 48.0f) green = 48.0f;
+    if (blue > 48.0f) blue = 48.0f;
     pixels[i] = (struct iterate_kit_rgb8){
-      (uint8_t)(red + 0.5f), (uint8_t)(green + 0.5f), (uint8_t)(blue + 0.5f),
+      clamp_u8(red), clamp_u8(green), clamp_u8(blue),
     };
   }
 }

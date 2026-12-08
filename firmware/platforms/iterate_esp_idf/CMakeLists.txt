@@ -1,6 +1,7 @@
 idf_component_register(
   SRCS
     configuration.c
+    device_audio_ws.c
     esp_tls_stream.c
     reset_reason.c
     restart_note.c
@@ -20,7 +21,8 @@ idf_component_register(
     esp_wifi
     lwip
     mbedtls
-    nvs_flash)
+    nvs_flash
+    webrtc_media)
 
 target_compile_features(${COMPONENT_LIB} PUBLIC c_std_99)
 target_compile_options(${COMPONENT_LIB} PRIVATE

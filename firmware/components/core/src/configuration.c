@@ -27,6 +27,8 @@ enum {
   CONFIGURATION_FIELD_STATUS_VOICE = 6,
   CONFIGURATION_FIELD_OAUTH_CLIENT_ID = 7,
   CONFIGURATION_FIELD_OAUTH_REFRESH_TOKEN = 8,
+  /* Repeatable fallback Wi-Fi network: u8 ssid_len | ssid | password. */
+  CONFIGURATION_FIELD_WIFI_NETWORK = 9,
 };
 
 /* Indexed by enum iterate_kit_status_voice; Kit's encoder (src/firmware/config-image.ts) writes these. */
@@ -275,6 +277,7 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
   size_t payload_size;
   size_t offset = 0U;
   uint32_t seen_fields = 0U;
+  size_t extra_wifi_count = 0U;
   const uint32_t required_fields =
       (UINT32_C(1) << CONFIGURATION_FIELD_WIFI_SSID) |
       (UINT32_C(1) << CONFIGURATION_FIELD_WIFI_PASSWORD) |
@@ -389,6 +392,37 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
         break;
       case CONFIGURATION_FIELD_STATUS_VOICE:
         break;
+      case CONFIGURATION_FIELD_WIFI_NETWORK: {
+        if (extra_wifi_count >= (size_t)(ITERATE_KIT_WIFI_MAX_NETWORKS - 1)) {
+          return fail(configuration, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+        }
+        if (field_size < 1U) {
+          return fail(configuration, ITERATE_KIT_CONFIGURATION_MALFORMED_FIELD);
+        }
+        const size_t ssid_len = (size_t)value[0];
+        if (ssid_len == 0U || 1U + ssid_len > field_size) {
+          return fail(configuration, ITERATE_KIT_CONFIGURATION_MALFORMED_FIELD);
+        }
+        const size_t pass_len = field_size - 1U - ssid_len;
+        struct iterate_kit_wifi_network *slot =
+            &configuration->wifi_networks[1U + extra_wifi_count];
+        copy_error = copy_field(
+            slot->ssid, sizeof(slot->ssid), value + 1U, ssid_len, false);
+        if (copy_error != ITERATE_KIT_CONFIGURATION_OK) {
+          return fail(configuration, copy_error);
+        }
+        copy_error = copy_field(
+            slot->password,
+            sizeof(slot->password),
+            value + 1U + ssid_len,
+            pass_len,
+            true);
+        if (copy_error != ITERATE_KIT_CONFIGURATION_OK) {
+          return fail(configuration, copy_error);
+        }
+        extra_wifi_count += 1U;
+        continue;
+      }
       default:
         /*
          * Unknown tags are length-delimited and integrity-protected, so older
@@ -421,6 +455,15 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
         configuration,
         ITERATE_KIT_CONFIGURATION_MISSING_FIELD);
   }
+  memcpy(
+      configuration->wifi_networks[0].ssid,
+      configuration->wifi_ssid,
+      sizeof(configuration->wifi_networks[0].ssid));
+  memcpy(
+      configuration->wifi_networks[0].password,
+      configuration->wifi_password,
+      sizeof(configuration->wifi_networks[0].password));
+  configuration->wifi_network_count = (uint8_t)(1U + extra_wifi_count);
   /*
    * ONE PLATFORM, WHOLE. A half set is a missing field; both sets would leave
    * the board to guess which credential the image meant, so that is refused.

@@ -18,6 +18,7 @@ enum {
   ITERATE_KIT_CONFIGURATION_HEADER_SIZE = 16,
   ITERATE_KIT_WIFI_SSID_CAPACITY = 33,
   ITERATE_KIT_WIFI_PASSWORD_CAPACITY = 65,
+  ITERATE_KIT_WIFI_MAX_NETWORKS = 8,
   ITERATE_KIT_OS_BASE_URL_CAPACITY = 129,
   ITERATE_KIT_PROJECT_ID_CAPACITY = 65,
   ITERATE_KIT_PROJECT_API_KEY_CAPACITY = 129,
@@ -65,6 +66,11 @@ enum iterate_kit_configuration_platform {
   ITERATE_KIT_CONFIGURATION_PLATFORM_MIND,
 };
 
+struct iterate_kit_wifi_network {
+  char ssid[ITERATE_KIT_WIFI_SSID_CAPACITY];
+  char password[ITERATE_KIT_WIFI_PASSWORD_CAPACITY];
+};
+
 /**
  * Fixed-capacity, NUL-terminated boot configuration. The decoder allocates no
  * memory and clears every field on every error, so callers never observe a
@@ -75,6 +81,10 @@ enum iterate_kit_configuration_platform {
 struct iterate_kit_configuration {
   char wifi_ssid[ITERATE_KIT_WIFI_SSID_CAPACITY];
   char wifi_password[ITERATE_KIT_WIFI_PASSWORD_CAPACITY];
+  /** All configured Wi-Fi networks (slot 0 mirrors wifi_ssid/wifi_password). */
+  struct iterate_kit_wifi_network wifi_networks[ITERATE_KIT_WIFI_MAX_NETWORKS];
+  /** Number of populated entries in `wifi_networks` (1..ITERATE_KIT_WIFI_MAX_NETWORKS). */
+  uint8_t wifi_network_count;
   char os_base_url[ITERATE_KIT_OS_BASE_URL_CAPACITY];
   char project_id[ITERATE_KIT_PROJECT_ID_CAPACITY];
   char project_api_key[ITERATE_KIT_PROJECT_API_KEY_CAPACITY];

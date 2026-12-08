@@ -31,8 +31,12 @@ static void run(void *context) {
           status.milliamps, (unsigned long)status.contracts);
       previous = status.state;
     }
-    /* Failed is terminal until reboot: keep the reason, never hammer I2C. */
-    const TickType_t ticks = pdMS_TO_TICKS(status.state == ITERATE_KIT_PD_FAILED ? 1000 : 2);
+    /* Failed is terminal until reboot; once READY, 50 ms polling avoids
+     * preempting WebRTC/audio at priority 10 every 2 ms. */
+    const uint32_t poll_ms =
+        status.state == ITERATE_KIT_PD_FAILED ? 1000U :
+        status.state == ITERATE_KIT_PD_READY ? 50U : 2U;
+    const TickType_t ticks = pdMS_TO_TICKS(poll_ms);
     vTaskDelay(ticks > 0 ? ticks : 1);
   }
 }

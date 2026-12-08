@@ -220,3 +220,53 @@ test("encodeDeviceConfiguration: the mind golden image", () => {
     `"495445524b495431bd000000e57ff5f901060073747564696f021c00636f727265637420686f727365206261747465727920737461706c65031b0068747470733a2f2f697465726174652e6578616d706c652e636f6d07530068747470733a2f2f6b2e697465726174652e636f6d2f646576696365732f6d61632f636c69656e74732f30303030303030302d303030302d343030302d383030302d3030303030303030303030302e6a736f6e081500757365725f313a6772616e745f313a73656372657406060073706f6b656e"`,
   );
 });
+
+test("encodeDeviceConfiguration: encodes repeatable tag-9 extra Wi-Fi networks up to 8 total", () => {
+  const image = encodeDeviceConfiguration(
+    {
+      ...mindConfiguration,
+      extraWifi: [
+        { ssid: "mispwoso-iot", password: "thanksforallthedevices" },
+        { ssid: "hotel-open", password: "" },
+      ],
+    },
+    1024,
+  );
+  const view = new DataView(image.buffer, image.byteOffset, image.byteLength);
+  const payloadLength = view.getUint32(8, true);
+  const payload = image.subarray(16, 16 + payloadLength);
+  const extra: Array<{ ssid: string; password: string }> = [];
+  let offset = 0;
+  const decoder = new TextDecoder();
+  while (offset < payload.byteLength) {
+    const tag = payload[offset]!;
+    const length = payload[offset + 1]! | (payload[offset + 2]! << 8);
+    offset += 3;
+    const raw = payload.subarray(offset, offset + length);
+    offset += length;
+    if (tag === 9) {
+      const ssidLen = raw[0]!;
+      extra.push({
+        ssid: decoder.decode(raw.subarray(1, 1 + ssidLen)),
+        password: decoder.decode(raw.subarray(1 + ssidLen)),
+      });
+    }
+  }
+  expect(extra).toEqual([
+    { ssid: "mispwoso-iot", password: "thanksforallthedevices" },
+    { ssid: "hotel-open", password: "" },
+  ]);
+
+  expect(() =>
+    encodeDeviceConfiguration(
+      {
+        ...mindConfiguration,
+        extraWifi: Array.from({ length: 8 }, (_, i) => ({
+          ssid: `travel-${i}`,
+          password: "password1234",
+        })),
+      },
+      2048,
+    ),
+  ).toThrow("at most 8 Wi-Fi networks");
+});

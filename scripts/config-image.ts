@@ -27,6 +27,8 @@ export function image(options: {
   wifiSsid: string;
   /** Empty, the default, for an open network. */
   wifiPassword?: string;
+  /** Optional fallback Wi-Fi networks as `ssid:password` (or `ssid` for open), up to 7. */
+  extraWifi?: string[];
   osBaseUrl: string;
   /** The old platform: the project. */
   projectId?: string;
@@ -43,9 +45,16 @@ export function image(options: {
   const statusVoice = options.statusVoice || "greensleeves";
   if (!isStatusVoice(statusVoice))
     throw new Error(`--status-voice ${statusVoice} is no status voice.`);
+  const extraWifi = (options.extraWifi ?? []).map((entry) => {
+    const colon = entry.indexOf(":");
+    return colon === -1
+      ? { ssid: entry, password: "" }
+      : { ssid: entry.slice(0, colon), password: entry.slice(colon + 1) };
+  });
   const bytes = encodeDeviceConfiguration(
     {
       wifi: { ssid: options.wifiSsid, password: options.wifiPassword || "" },
+      ...(extraWifi.length > 0 ? { extraWifi } : {}),
       iterate: credentialOf(options),
       statusVoice,
     },

@@ -22,6 +22,10 @@ const fieldProjectApiKey = 5;
 const fieldStatusVoice = 6;
 const fieldOauthClientId = 7;
 const fieldOauthRefreshToken = 8;
+/** Repeatable fallback Wi-Fi network: u8 ssid_len | ssid_bytes | password_bytes. */
+const fieldWifiNetwork = 9;
+
+export const WIFI_MAX_NETWORKS = 8;
 
 /**
  * How a board says its connection status out loud before it reaches iterate: sung to a tune, spoken,
@@ -68,11 +72,15 @@ export interface MindCredential {
   refreshToken: string;
 }
 
+export interface WifiNetwork {
+  ssid: string;
+  password: string;
+}
+
 export interface DeviceConfiguration {
-  wifi: {
-    ssid: string;
-    password: string;
-  };
+  wifi: WifiNetwork;
+  /** Up to 7 additional fallback Wi-Fi networks (8 total with `wifi`). */
+  extraWifi?: readonly WifiNetwork[];
   iterate: ProjectCredential | MindCredential;
   statusVoice: StatusVoice;
 }
@@ -119,6 +127,13 @@ export function encodeDeviceConfiguration(
 
   const textEncoder = new TextEncoder();
   const magic = textEncoder.encode(CONFIG_MAGIC);
+  const extraWifi = configuration.extraWifi ?? [];
+  if (extraWifi.length > WIFI_MAX_NETWORKS - 1) {
+    throw new Error(`Device configuration supports at most ${WIFI_MAX_NETWORKS} Wi-Fi networks.`);
+  }
+  const extraWifiFields = extraWifi.map((network, index) =>
+    encodeExtraWifiField(network, index + 2, textEncoder),
+  );
   const payload = encodeFields(
     [
       {
@@ -140,10 +155,7 @@ export function encodeDeviceConfiguration(
         value: configuration.wifi.password,
         mayBeEmpty: true,
         maxBytes: wifiPasswordMaxBytes,
-        validate: (value, bytes) =>
-          bytes.byteLength === 0 ||
-          (bytes.byteLength >= 8 && bytes.byteLength <= 63) ||
-          (bytes.byteLength === 64 && /^[0-9a-fA-F]+$/.test(value)),
+        validate: isValidWifiPassword,
       },
       {
         tag: fieldOsBaseUrl,
@@ -160,6 +172,7 @@ export function encodeDeviceConfiguration(
       },
     ],
     textEncoder,
+    extraWifiFields,
   );
   if (payload.byteLength > partitionSize - CONFIG_HEADER_BYTES) {
     throw new Error(
@@ -227,32 +240,81 @@ interface ConfigurationField {
   validate?: (value: string, bytes: Uint8Array) => boolean;
 }
 
+function isValidWifiPassword(value: string, bytes: Uint8Array) {
+  return (
+    bytes.byteLength === 0 ||
+    (bytes.byteLength >= 8 && bytes.byteLength <= 63) ||
+    (bytes.byteLength === 64 && /^[0-9a-fA-F]+$/.test(value))
+  );
+}
+
+function encodeExtraWifiField(
+  network: WifiNetwork,
+  slotNumber: number,
+  textEncoder: TextEncoder,
+): { tag: number; bytes: Uint8Array } {
+  const ssidName = `Wi-Fi #${slotNumber} SSID`;
+  const passwordName = `Wi-Fi #${slotNumber} password`;
+  if (network.ssid.length === 0) {
+    throw new Error(`Device configuration is missing its ${ssidName}.`);
+  }
+  const ssidBytes = textEncoder.encode(network.ssid);
+  if (ssidBytes.includes(0)) {
+    throw new Error(`Device configuration ${ssidName} cannot contain a NUL character.`);
+  }
+  if (ssidBytes.byteLength > wifiSsidMaxBytes) {
+    throw new Error(`Device configuration ${ssidName} is longer than firmware allows.`);
+  }
+  const passwordBytes = textEncoder.encode(network.password);
+  if (passwordBytes.includes(0)) {
+    throw new Error(`Device configuration ${passwordName} cannot contain a NUL character.`);
+  }
+  if (passwordBytes.byteLength > wifiPasswordMaxBytes) {
+    throw new Error(`Device configuration ${passwordName} is longer than firmware allows.`);
+  }
+  if (!isValidWifiPassword(network.password, passwordBytes)) {
+    throw new Error(`Device configuration has an invalid ${passwordName}.`);
+  }
+  const packed = new Uint8Array(1 + ssidBytes.byteLength + passwordBytes.byteLength);
+  packed[0] = ssidBytes.byteLength;
+  packed.set(ssidBytes, 1);
+  packed.set(passwordBytes, 1 + ssidBytes.byteLength);
+  return { tag: fieldWifiNetwork, bytes: packed };
+}
+
 /**
  * Lay out the tag-length-value payload.
  *
  * Required empty fields throw here, before a device can reject the completed
  * partition at boot with an unhelpful missing-field fault.
  */
-function encodeFields(fields: readonly ConfigurationField[], textEncoder: TextEncoder) {
-  const encoded = fields.flatMap((field) => {
-    if (field.value.length === 0 && field.mayBeEmpty !== true) {
-      throw new Error(`Device configuration is missing its ${field.name}.`);
-    }
-    const bytes = textEncoder.encode(field.value);
-    if (bytes.includes(0)) {
-      throw new Error(`Device configuration ${field.name} cannot contain a NUL character.`);
-    }
-    if (field.maxBytes !== undefined && bytes.byteLength > field.maxBytes) {
-      throw new Error(`Device configuration ${field.name} is longer than firmware allows.`);
-    }
-    if (field.validate && !field.validate(field.value, bytes)) {
-      throw new Error(`Device configuration has an invalid ${field.name}.`);
-    }
-    if (bytes.byteLength > 0xffff) {
-      throw new Error(`Configuration field ${field.tag} is longer than the format allows.`);
-    }
-    return [{ tag: field.tag, bytes }];
-  });
+function encodeFields(
+  fields: readonly ConfigurationField[],
+  textEncoder: TextEncoder,
+  rawFields: readonly { tag: number; bytes: Uint8Array }[] = [],
+) {
+  const encoded = [
+    ...fields.flatMap((field) => {
+      if (field.value.length === 0 && field.mayBeEmpty !== true) {
+        throw new Error(`Device configuration is missing its ${field.name}.`);
+      }
+      const bytes = textEncoder.encode(field.value);
+      if (bytes.includes(0)) {
+        throw new Error(`Device configuration ${field.name} cannot contain a NUL character.`);
+      }
+      if (field.maxBytes !== undefined && bytes.byteLength > field.maxBytes) {
+        throw new Error(`Device configuration ${field.name} is longer than firmware allows.`);
+      }
+      if (field.validate && !field.validate(field.value, bytes)) {
+        throw new Error(`Device configuration has an invalid ${field.name}.`);
+      }
+      if (bytes.byteLength > 0xffff) {
+        throw new Error(`Configuration field ${field.tag} is longer than the format allows.`);
+      }
+      return [{ tag: field.tag, bytes }];
+    }),
+    ...rawFields,
+  ];
 
   const payload = new Uint8Array(
     encoded.reduce((total, field) => total + 3 + field.bytes.byteLength, 0),

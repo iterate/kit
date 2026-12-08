@@ -85,6 +85,34 @@ void iterate_kit_webrtc_stats(
     const iterate_kit_webrtc_session_t *session,
     iterate_kit_webrtc_stats_t *out);
 
+/* Direct binary PCM16 16 kHz WebSocket audio leg (zero Opus/DTLS/SFU on device). */
+typedef struct {
+  void *context;
+  void (*on_state)(void *context, iterate_kit_webrtc_state_t state);
+  void (*on_remote_pcm)(void *context, const int16_t *samples, size_t sample_count);
+  void (*on_clear)(void *context);
+} iterate_kit_pcm_ws_callbacks_t;
+
+typedef struct iterate_kit_pcm_ws_session iterate_kit_pcm_ws_session_t;
+
+iterate_kit_pcm_ws_session_t *iterate_kit_pcm_ws_open(
+    const char *url,
+    const iterate_kit_pcm_ws_callbacks_t *callbacks);
+
+void iterate_kit_pcm_ws_close(iterate_kit_pcm_ws_session_t *session);
+
+bool iterate_kit_pcm_ws_send_pcm(
+    iterate_kit_pcm_ws_session_t *session,
+    const int16_t *samples,
+    size_t sample_count);
+
+iterate_kit_webrtc_state_t iterate_kit_pcm_ws_state(
+    const iterate_kit_pcm_ws_session_t *session);
+
+void iterate_kit_pcm_ws_stats(
+    const iterate_kit_pcm_ws_session_t *session,
+    iterate_kit_webrtc_stats_t *out);
+
 #ifdef __cplusplus
 }
 #endif

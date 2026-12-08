@@ -40,6 +40,8 @@ struct iterate_kit_voice_view {
    * board may keep the pointer. Empty is the honest steady state.
    */
   const char *status;
+  /** The Wi-Fi link is joined (used to distinguish Wi-Fi search from iterate connect). */
+  bool wifi_connected;
   /** The first rung: the Cap'n Web session to /api is up and this device is on it. */
   bool api_ready;
   /** The middle rung: the active call's direct conversation stream is ready. */
@@ -67,6 +69,8 @@ struct iterate_kit_voice_view {
   uint32_t speaker_peak;
   /** Unrecoverable start-up fault. Nothing clears it; the only exit is a reboot. */
   bool fault;
+  /** Credential rejected by the mind (requires re-provisioning). */
+  bool credential_refused;
   /**
    * A session the wake word starts gets a spoken answer from the loop ("Hello!",
    * or why it cannot talk), so the board plays no wake chime for it.

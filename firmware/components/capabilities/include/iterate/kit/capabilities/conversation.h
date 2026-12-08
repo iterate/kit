@@ -9,21 +9,30 @@
 extern "C" {
 #endif
 
+enum {
+  ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY = 128,
+  ITERATE_KIT_CONVERSATION_SAY_CAPACITY = 256,
+};
+
 /**
- * `conversation.start()` and `conversation.end()`: the remote press. Each call
- * sets one latch, and the voice loop takes both on its next pass as the
- * `start_call` / `end_call` edges the session grammar gives a physical press
- * (iterate/kit/session_grammar.h), so a remote and a physical control are one
- * path. Dispatch and the loop both run on the app task, so the latches need no
- * atomics. The latches keep no order: an end and a start that land in the same
- * pass are a restart, whichever came first, so a caller that means "end" awaits
- * its start() before it ends. A `true` answer means the edge was latched, not
- * that a call exists: call state is the loop's, and `health()` reports it.
+ * `conversation.start()`, `conversation.join()`, `conversation.stream()`, and
+ * `conversation.end()`: the remote press and arbitrary-context call pull.
+ *
+ * Each call latches an edge and optional target parameters (`context`,
+ * `inviteAi`, `say`); the voice loop consumes them on its next pass. Dispatch
+ * and the loop both run on the app task, so the latches need no atomics. A
+ * `true` answer means the edge was latched, not that a call exists: call state
+ * is the loop's, and `health()` reports it.
  */
 struct iterate_kit_conversation_control {
   bool start_call;
+  bool join_call;
   bool start_stream;
   bool end_call;
+  bool invite_ai;
+  bool has_invite_ai;
+  char context[ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY];
+  char say[ITERATE_KIT_CONVERSATION_SAY_CAPACITY];
 };
 
 struct iterate_kit_module iterate_kit_conversation_control_module(

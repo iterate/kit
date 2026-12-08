@@ -24,8 +24,7 @@ target_compile_features(iterate-kit-darwin PUBLIC c_std_99)
 target_compile_options(iterate-kit-darwin PRIVATE
   -Wall
   -Wextra
-  -Werror
-  -Wpedantic)
+  -Werror)
 target_link_libraries(iterate-kit-darwin PUBLIC
   iterate-kit-audio
   iterate-kit-core

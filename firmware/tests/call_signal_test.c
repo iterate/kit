@@ -146,17 +146,17 @@ static void test_join_publish_and_snapshot_pull(void) {
   assert(!f.last_is_sub_offer);
   assert(strcmp(f.last_sdp, "v=0\r\no=cf-ans\r\n") == 0);
 
-  /* Resolve media.snapshot() (import 7) with an already-live remote audio track (mid-call join). */
+  /* Resolve media.snapshot() (import 8: import 7 was call/attach-requested append) with an already-live remote audio track (mid-call join). */
   const char *snap_ok =
-      "[\"resolve\",7,{\"state\":{\"sources\":{"
+      "[\"resolve\",8,{\"state\":{\"sources\":{"
       "\"/agents/main#misha\":{\"live\":true,\"context\":\"/agents/main\",\"source\":\"misha\","
       "\"tracks\":{\"mic\":{\"track\":\"mic\",\"kind\":\"audio\"}}}}}}]";
   assert(capnweb_session_receive(&f.session, snap_ok, strlen(snap_ok)) == CAPNWEB_OK);
   assert(strcmp(cs.subscribed_track, "/agents/main#misha:mic") == 0);
 
-  /* Resolve media.pull() (import 8) with subscriber SDP offer. */
+  /* Resolve media.pull() (import 9) with subscriber SDP offer. */
   const char *pull_ok =
-      "[\"resolve\",8,{\"subscriberSessionId\":\"sfu-sub-1\",\"sdp\":\"v=0\\r\\no=cf-sub\\r\\n\"}]";
+      "[\"resolve\",9,{\"subscriberSessionId\":\"sfu-sub-1\",\"sdp\":\"v=0\\r\\no=cf-sub\\r\\n\"}]";
   assert(capnweb_session_receive(&f.session, pull_ok, strlen(pull_ok)) == CAPNWEB_OK);
   assert(f.remote_sdp_calls == 2);
   assert(f.last_is_sub_offer);
@@ -172,8 +172,88 @@ static void test_join_publish_and_snapshot_pull(void) {
   capnweb_session_close(&f.session);
 }
 
+static void test_arbitrary_context_skips_muted_and_switches_track(void) {
+  static struct fixture f;
+  memset(&f, 0, sizeof(f));
+
+  struct capnweb_session_options opts = {
+    {inert_dispatch, &f, NULL},
+    capture_fragment,
+    &f,
+    f.calls,
+    CALL_CAPACITY,
+    f.exports,
+    EXPORT_CAPACITY,
+    f.imports,
+    IMPORT_CAPACITY,
+    f.tokens,
+    TOKEN_CAPACITY,
+    f.output_buffer,
+    sizeof(f.output_buffer),
+  };
+  assert(capnweb_session_init(&f.session, &opts) == CAPNWEB_OK);
+
+  struct iterate_kit_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  assert(iterate_kit_stream_get(
+             &stream, &f.session, (struct capnweb_remote_capability){0}, "/calls/room") ==
+         CAPNWEB_OK);
+  const char *stream_ok = "[\"resolve\",1,[\"export\",-10]]";
+  assert(capnweb_session_receive(&f.session, stream_ok, strlen(stream_ok)) == CAPNWEB_OK);
+
+  struct iterate_kit_stream_subscription sub;
+  memset(&sub, 0, sizeof(sub));
+  struct iterate_kit_call_signal cs;
+  memset(&cs, 0, sizeof(cs));
+  struct iterate_kit_call_signal_callbacks cbs = {
+      .context = &f,
+      .on_joined = on_joined,
+      .on_remote_sdp = on_remote_sdp,
+      .on_failed = on_failed,
+  };
+
+  /* Join /calls/room with invite_ai=false (human-only Meet room). */
+  assert(iterate_kit_call_signal_start(
+             &cs, &cbs, &f.session, &stream, &sub,
+             "/calls/room", "kit-satellite1-2", "satellite1", false) == CAPNWEB_OK);
+  const char *sub_ok = "[\"resolve\",2,[\"export\",-11]]";
+  const char *facet_ok = "[\"resolve\",3,[\"export\",-20]]";
+  assert(capnweb_session_receive(&f.session, sub_ok, strlen(sub_ok)) == CAPNWEB_OK);
+  assert(capnweb_session_receive(&f.session, facet_ok, strlen(facet_ok)) == CAPNWEB_OK);
+  iterate_kit_call_signal_update(&cs);
+  assert(cs.joined_sent);
+  assert(!cs.invite_ai);
+
+  const char *ice_ok = "[\"resolve\",5,[[{\"urls\":[\"stun:stun.cloudflare.com:3478\"]}]]]";
+  assert(capnweb_session_receive(&f.session, ice_ok, strlen(ice_ok)) == CAPNWEB_OK);
+  assert(iterate_kit_call_signal_publish(&cs, "0", "v=0\r\no=local\r\n") == CAPNWEB_OK);
+  const char *pub_ok = "[\"resolve\",6,{\"sessionId\":\"sfu-pub-2\",\"sdp\":\"v=0\\r\\no=cf-ans\\r\\n\"}]";
+  assert(capnweb_session_receive(&f.session, pub_ok, strlen(pub_ok)) == CAPNWEB_OK);
+
+  /* Snapshot (import 8: import 7 was call/attach-requested) has one muted track (on:false) and one live human mic track (on:true). */
+  const char *snap_ok =
+      "[\"resolve\",8,{\"state\":{\"sources\":{"
+      "\"/calls/room#muted-peer\":{\"live\":true,\"context\":\"/calls/room\",\"source\":\"muted-peer\","
+      "\"tracks\":{\"mic\":{\"track\":\"mic\",\"kind\":\"audio\",\"on\":false}}},"
+      "\"/calls/room#jonas\":{\"live\":true,\"context\":\"/calls/room\",\"source\":\"jonas\","
+      "\"tracks\":{\"mic\":{\"track\":\"mic\",\"kind\":\"audio\",\"on\":true}}}}}}]";
+  assert(capnweb_session_receive(&f.session, snap_ok, strlen(snap_ok)) == CAPNWEB_OK);
+  assert(strcmp(cs.subscribed_track, "/calls/room#jonas:mic") == 0);
+
+  /* If pull is rejected due to a leave race (import 9), the call stays live instead of failing. */
+  const char *pull_err = "[\"reject\",9,[\"error\",\"Error\",\"Track jonas/mic is not live\"]]";
+  assert(capnweb_session_receive(&f.session, pull_err, strlen(pull_err)) == CAPNWEB_OK);
+  assert(cs.state == ITERATE_KIT_CALL_SIGNAL_LIVE);
+  assert(f.failed_calls == 0);
+  assert(cs.subscribed_track[0] == '\0');
+
+  assert(iterate_kit_call_signal_leave(&cs) == CAPNWEB_OK);
+  capnweb_session_close(&f.session);
+}
+
 int main(void) {
   test_join_publish_and_snapshot_pull();
+  test_arbitrary_context_skips_muted_and_switches_track();
   printf("call_signal_test: OK\n");
   return 0;
 }

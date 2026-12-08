@@ -49,6 +49,10 @@ typedef void (*iterate_kit_call_remote_sdp_fn)(
     const char *sdp,
     bool is_sub_offer);
 
+typedef void (*iterate_kit_call_device_socket_fn)(
+    void *context,
+    const char *url);
+
 typedef void (*iterate_kit_call_failed_fn)(
     void *context,
     const char *reason);
@@ -57,6 +61,7 @@ struct iterate_kit_call_signal_callbacks {
   void *context;
   iterate_kit_call_joined_fn on_joined;
   iterate_kit_call_remote_sdp_fn on_remote_sdp;
+  iterate_kit_call_device_socket_fn on_device_socket;
   iterate_kit_call_failed_fn on_failed;
 };
 
@@ -73,6 +78,8 @@ struct iterate_kit_call_signal {
   struct iterate_kit_stream_subscription *subscription;
   struct capnweb_remote_capability media_facet;
   bool has_media_facet;
+  struct capnweb_remote_capability call_facet;
+  bool has_call_facet;
 
   enum iterate_kit_call_signal_state state;
   uint32_t epoch;
@@ -106,6 +113,8 @@ struct iterate_kit_call_signal {
   struct iterate_kit_call_signal_req req_pull;
   struct iterate_kit_call_signal_req req_renegotiate;
   struct iterate_kit_call_signal_req req_unpublish;
+  struct iterate_kit_call_signal_req req_call_facet;
+  struct iterate_kit_call_signal_req req_device_socket;
 };
 
 enum capnweb_status iterate_kit_call_signal_start(

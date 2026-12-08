@@ -68,6 +68,8 @@ enum iterate_kit_reach {
  */
 struct iterate_kit_conversation_visual_state {
   enum iterate_kit_network_state network;
+  /** Wi-Fi link is joined (even if iterate /api is not yet connected). */
+  bool wifi_connected;
   /** How much of the chain to a live conversation is up; three pixels of it. */
   enum iterate_kit_reach reach;
   bool conversation_active;

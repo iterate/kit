@@ -50,3 +50,46 @@ void iterate_kit_webrtc_stats(
     out->opus_rx_errors = 0U;
   }
 }
+
+struct iterate_kit_pcm_ws_session {
+  iterate_kit_webrtc_state_t state;
+};
+
+iterate_kit_pcm_ws_session_t *iterate_kit_pcm_ws_open(
+    const char *url,
+    const iterate_kit_pcm_ws_callbacks_t *callbacks) {
+  (void)url;
+  (void)callbacks;
+  return NULL;
+}
+
+void iterate_kit_pcm_ws_close(iterate_kit_pcm_ws_session_t *session) {
+  (void)session;
+}
+
+bool iterate_kit_pcm_ws_send_pcm(
+    iterate_kit_pcm_ws_session_t *session,
+    const int16_t *samples,
+    size_t sample_count) {
+  (void)session;
+  (void)samples;
+  (void)sample_count;
+  return false;
+}
+
+iterate_kit_webrtc_state_t iterate_kit_pcm_ws_state(
+    const iterate_kit_pcm_ws_session_t *session) {
+  return session ? session->state : ITERATE_KIT_WEBRTC_STATE_IDLE;
+}
+
+void iterate_kit_pcm_ws_stats(
+    const iterate_kit_pcm_ws_session_t *session,
+    iterate_kit_webrtc_stats_t *out) {
+  (void)session;
+  if (out) {
+    out->opus_tx_frames = 0U;
+    out->opus_rx_frames = 0U;
+    out->opus_tx_errors = 0U;
+    out->opus_rx_errors = 0U;
+  }
+}

@@ -135,8 +135,31 @@ static void clipping_and_clock_wrap_remain_bounded(void) {
   }
 }
 
+static void boot_wifi_and_iterate_connect_states_are_distinct(void) {
+  struct iterate_kit_conversation_visual_state wifi_search = {0};
+  struct iterate_kit_conversation_visual_state iterate_connect = {.wifi_connected = true};
+  struct iterate_kit_conversation_ring a1 = {0}, a2 = {0};
+  struct iterate_kit_rgb8 amber[12], cyan[12], amber_later[12];
+  iterate_kit_conversation_ring_animate(&a1, &wifi_search, 0U, amber);
+  iterate_kit_conversation_ring_animate(&a1, &wifi_search, 400U, amber_later);
+  iterate_kit_conversation_ring_animate(&a2, &iterate_connect, 0U, cyan);
+  /* 1) Boot/Wi-Fi search: amber (red > green, blue == 0) and rotating. */
+  assert(amber[0].red > amber[0].green && amber[0].blue == 0U);
+  assert(amber[0].red != amber_later[0].red);
+  /* 2) Wi-Fi connected, connecting to iterate: cyan/blue (blue > red). */
+  assert(cyan[0].blue > cyan[0].green && cyan[0].green > cyan[0].red);
+  /* 5) Terminal error pulses over time (distinct from steady dim red mute). */
+  struct iterate_kit_conversation_visual_state err = {.media_failed = true};
+  struct iterate_kit_conversation_ring a3 = {0};
+  struct iterate_kit_rgb8 e0[12], e500[12];
+  iterate_kit_conversation_ring_animate(&a3, &err, 0U, e0);
+  iterate_kit_conversation_ring_animate(&a3, &err, 500U, e500);
+  assert(e500[0].red > e0[0].red && e0[0].red > 5U && e500[0].blue == 0U);
+}
+
 int main(void) {
   ready_is_a_still_faint_white_ring();
+  boot_wifi_and_iterate_connect_states_are_distinct();
   capture_stays_visible_before_connection_and_between_words();
   both_audio_sources_contribute_and_decay_gently();
   closed_capture_and_ended_calls_discard_audio_history();
