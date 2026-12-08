@@ -23,7 +23,8 @@
     "firmware:build:host": "pnpm firmware:configure && cmake --build firmware/.build/host --parallel",
     "firmware:test:host": "pnpm firmware:build:host && ctest --test-dir firmware/.build/host --output-on-failure",
     "firmware:build": "node ./scripts/firmware-release.ts build",
-    "firmware:sim": "node ./scripts/sim.ts"
+    "firmware:sim": "node ./scripts/sim.ts",
+    "firmware:sim:test": "node ./scripts/sim-test.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
