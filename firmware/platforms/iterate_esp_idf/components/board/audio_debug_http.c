@@ -246,7 +246,7 @@ static esp_err_t send_ring_snapshot(httpd_req_t *req, int mode) {
     return ESP_FAIL;
   }
 
-  int16_t chunk[512]; /* 256 stereo frames or 512 mono frames = 1024 bytes */
+  static int16_t chunk[512]; /* 256 stereo frames or 512 mono frames = 1024 bytes */
   const uint32_t step = (mode == 0) ? 256U : 512U;
   for (uint32_t off = 0U; off < frames; off += step) {
     const uint32_t n = (frames - off) < step ? (frames - off) : step;
@@ -332,7 +332,7 @@ void iterate_kit_audio_debug_http_start(void) {
   config.ctrl_port = 32769;
   config.core_id = 0;
   config.task_priority = tskIDLE_PRIORITY + 2;
-  config.stack_size = 3072;
+  config.stack_size = 4096;
   config.max_open_sockets = 3;
   config.lru_purge_enable = true;
 

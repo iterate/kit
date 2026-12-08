@@ -28,6 +28,7 @@
 #include "capnweb/capnweb.h"
 #include "iterate/kit/audio_codec.h"
 #include "iterate/kit/audio_player.h"
+#include "iterate/kit/platforms/audio_url_stream.h"
 #include "iterate/kit/retry_gate.h"
 #include "iterate/kit/platforms/reset_reason.h"
 #include "iterate/kit/capabilities/system_update.h"
@@ -689,6 +690,14 @@ static void admit_speaker_frame(const uint8_t *pcm, size_t pcm_length) {
 /* Assemble arbitrary wire chunks into fixed-size speaker queue frames. */
 static uint8_t speaker_partial[FRAME_BYTES];
 static size_t speaker_partial_length;
+
+/* Flush any trailing partial frame (zero-padded to 20 ms) so the final syllable never clips. */
+static void flush_speaker_partial(void) {
+  if (speaker_partial_length == 0U) return;
+  memset(speaker_partial + speaker_partial_length, 0, FRAME_BYTES - speaker_partial_length);
+  admit_speaker_frame(speaker_partial, FRAME_BYTES);
+  speaker_partial_length = 0U;
+}
 
 static void on_speaker_pcm(
     void *context,
@@ -2033,6 +2042,8 @@ static bool initialise_rings(void) {
 
 /* Defined beside health_json, which it adapts. */
 static size_t render_health(void *context, char *out, size_t capacity);
+static enum iterate_kit_status speaker_play_url_cb(
+    void *context, const struct iterate_kit_speaker_play_url_request *request);
 static enum iterate_kit_status speaker_play_pcm_cb(
     void *context, const struct iterate_kit_speaker_play_pcm_request *request);
 static enum iterate_kit_status speaker_stop_cb(void *context);
@@ -2062,6 +2073,14 @@ static bool initialise_connection(void) {
    */
   {
     struct iterate_kit_speaker_driver drv = runtime.facts->speaker;
+    const char *mind_host = runtime.configuration.os_base_url;
+    if (strncmp(mind_host, "https://", 8U) == 0) {
+      mind_host += 8U;
+    } else if (strncmp(mind_host, "http://", 7U) == 0) {
+      mind_host += 7U;
+    }
+    drv.mind_host = mind_host;
+    drv.play_url = speaker_play_url_cb;
     drv.play_pcm = speaker_play_pcm_cb;
     drv.stop = speaker_stop_cb;
     if (iterate_kit_speaker_init(&speaker, &drv) == ITERATE_KIT_OK) {
@@ -2690,6 +2709,7 @@ static void status_voice_init(void) {
 
 static void audio_player_flush_cb(void *context) {
   (void)context;
+  iterate_kit_audio_url_stream_stop();
   (void)abandon_speaker_audio();
 }
 
@@ -2704,6 +2724,61 @@ static const struct iterate_kit_audio_player_sink voice_audio_sink = {
   .flush = audio_player_flush_cb,
   .emit_pcm = audio_player_emit_pcm_cb,
 };
+
+static bool url_stream_on_chunk_cb(
+    void *context, uint32_t generation, const uint8_t *data, size_t length) {
+  (void)context;
+  return iterate_kit_audio_player_feed(
+      &runtime.audio_player, &voice_audio_sink, generation, data, length);
+}
+
+static void url_stream_on_done_cb(void *context, uint32_t generation) {
+  (void)context;
+  (void)iterate_kit_audio_player_finish(&runtime.audio_player, generation);
+  atomic_store_explicit(
+      &runtime.speaker_answer_done_generation,
+      atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
+      memory_order_release);
+}
+
+static enum iterate_kit_status speaker_play_url_cb(
+    void *context, const struct iterate_kit_speaker_play_url_request *request) {
+  (void)context;
+  if (request == NULL || request->url == NULL || request->url[0] == '\0') {
+    return ITERATE_KIT_INVALID_ARGUMENT;
+  }
+  uint32_t gen = 0U;
+  /* Ogg Vorbis is decoded in PSRAM by audio_url_stream and fed as PCM16. */
+  const enum iterate_kit_audio_format player_fmt =
+      request->format == ITERATE_KIT_AUDIO_FORMAT_OGG_VORBIS
+          ? ITERATE_KIT_AUDIO_FORMAT_PCM16
+          : request->format;
+  const enum iterate_kit_audio_arbitration arb = iterate_kit_audio_player_begin(
+      &runtime.audio_player, &voice_audio_sink, request->priority, player_fmt, &gen);
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_REJECTED) return ITERATE_KIT_BACKPRESSURE;
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_INVALID) return ITERATE_KIT_INVALID_ARGUMENT;
+
+  struct iterate_kit_audio_url_stream_request stream_req = {
+    .url = request->url,
+    .format = request->format,
+    .generation = gen,
+    .has_aes_key = request->has_aes_key,
+  };
+  if (request->has_aes_key) {
+    memcpy(stream_req.aes_key, request->aes_key, sizeof(stream_req.aes_key));
+  }
+  const struct iterate_kit_audio_url_stream_callbacks stream_cbs = {
+    .context = NULL,
+    .on_encoded = url_stream_on_chunk_cb,
+    .on_pcm16 = url_stream_on_chunk_cb,
+    .on_done = url_stream_on_done_cb,
+  };
+  if (!iterate_kit_audio_url_stream_start(&stream_req, &stream_cbs)) {
+    (void)iterate_kit_audio_player_finish(&runtime.audio_player, gen);
+    return ITERATE_KIT_UNAVAILABLE;
+  }
+  return ITERATE_KIT_OK;
+}
 
 static enum iterate_kit_status speaker_play_pcm_cb(
     void *context, const struct iterate_kit_speaker_play_pcm_request *request) {
@@ -2729,6 +2804,7 @@ static enum iterate_kit_status speaker_play_pcm_cb(
 
 static enum iterate_kit_status speaker_stop_cb(void *context) {
   (void)context;
+  iterate_kit_audio_url_stream_stop();
   (void)iterate_kit_audio_player_stop(
       &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
   return ITERATE_KIT_OK;
@@ -3623,6 +3699,7 @@ void iterate_kit_voice_loop_step(void) {
           on_speaker_pcm(NULL, (const uint8_t *)rx_f.samples, (size_t)rx_f.sample_count * sizeof(int16_t));
         }
         if ((rx_f.flags & ITERATE_KIT_PCM_WS_FLAG_LAST_FRAME) != 0U) {
+          flush_speaker_partial();
           atomic_store_explicit(
               &runtime.speaker_answer_done_generation,
               atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),

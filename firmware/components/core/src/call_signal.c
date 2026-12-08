@@ -776,7 +776,7 @@ static enum capnweb_status call_signal_start_internal(
           events_json,
           sizeof(events_json),
           "[{\"type\":\"call/join-requested\",\"payload\":{\"page\":\"%s\",\"name\":\"%s\"}},"
-          "{\"type\":\"voice/session-requested\",\"payload\":{\"facet\":\"voice-openai\"}}]",
+          "{\"type\":\"voice/session-requested\",\"payload\":{\"facet\":\"voice-gemini\"}}]",
           cs->page,
           cs->device);
     } else {
