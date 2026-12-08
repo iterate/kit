@@ -103,6 +103,7 @@ function MindSetup() {
   const preparing = useMutation({
     mutationFn: async (input: MindSetupInput): Promise<DeviceConfiguration> => ({
       wifi: input.wifi,
+      extraWifi: input.extraWifi,
       iterate: {
         baseUrl: input.signIn.platformOrigin,
         clientId: input.signIn.clientId,
@@ -188,11 +189,14 @@ function MindSetup() {
                 className="flex flex-col gap-6"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  const { wifi, statusVoice } = readWifiFields(new FormData(event.currentTarget));
+                  const { wifi, extraWifi, statusVoice } = readWifiFields(
+                    new FormData(event.currentTarget),
+                  );
                   preparing.mutate({
                     signIn: signIn.data,
                     target: { kind: "mind", name: signIn.data.address },
                     wifi,
+                    extraWifi,
                     statusVoice,
                   });
                 }}
