@@ -205,6 +205,16 @@ void iterate_kit_conversation_lights_render(
     return;
   }
 
+  if (state->provisioning_listening) {
+    /* Whole-output royal blue signals acoustic provisioning listening. */
+    for (uint8_t index = 0U;
+         index < ITERATE_KIT_CONVERSATION_LIGHT_COUNT;
+         ++index) {
+      pixels[index] = (struct iterate_kit_rgb8){0U, 6U, 44U};
+    }
+    return;
+  }
+
   render_network(state, pixels);
   render_audio(state, pixels);
 }

@@ -73,6 +73,8 @@ struct iterate_kit_voice_view {
   bool credential_refused;
   /** Incoming call is ringing on this device (awaiting button pickup). */
   bool ringing;
+  /** Listening for an acoustic setup/reprovisioning chirp (royal-blue pulse). */
+  bool provisioning_listening;
   /**
    * A session the wake word starts gets a spoken answer from the loop ("Hello!",
    * or why it cannot talk), so the board plays no wake chime for it.
@@ -109,6 +111,8 @@ struct iterate_kit_voice_intent {
   bool microphone_muted;
   /** With `start_call`: the wake word, not a hand, started it. */
   bool wake_word;
+  /** An edge: enter or exit acoustic provisioning listening mode (blue pulse). */
+  bool enter_provisioning;
 };
 
 /** Which fact about the current answer this note carries. */

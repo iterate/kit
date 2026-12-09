@@ -5,6 +5,12 @@
 
 #include <stdio.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#define SPEAKER_SCRATCH_ATTR EXT_RAM_BSS_ATTR
+#else
+#define SPEAKER_SCRATCH_ATTR
+#endif
 
 static const char *const set_volume_path[] = {"speaker", "setVolume"};
 static const char *const volume_path[] = {"speaker", "volume"};
@@ -12,10 +18,52 @@ static const char *const play_url_path[] = {"speaker", "playUrl"};
 static const char *const play_pcm_path[] = {"speaker", "playPcm"};
 static const char *const stop_path[] = {"speaker", "stop"};
 
+static bool parse_hex_nibble(char c, uint8_t *out) {
+  if (c >= '0' && c <= '9') {
+    *out = (uint8_t)(c - '0');
+    return true;
+  }
+  if (c >= 'a' && c <= 'f') {
+    *out = (uint8_t)(10 + (c - 'a'));
+    return true;
+  }
+  if (c >= 'A' && c <= 'F') {
+    *out = (uint8_t)(10 + (c - 'A'));
+    return true;
+  }
+  return false;
+}
+
+static bool parse_optional_aes_key_hex(
+    const struct capnweb_value *object, bool *has_key, uint8_t key_out[16]) {
+  char hex[40];
+  size_t len = 0U;
+  struct capnweb_value field = {0};
+  *has_key = false;
+  memset(key_out, 0, 16U);
+  if (!capnweb_value_object_get(object, "aesKeyHex", &field)) {
+    return true;
+  }
+  if (!iterate_kit_read_string_field(object, "aesKeyHex", hex, sizeof(hex), &len) ||
+      len != 32U) {
+    return false;
+  }
+  for (size_t i = 0U; i < 16U; ++i) {
+    uint8_t hi = 0U, lo = 0U;
+    if (!parse_hex_nibble(hex[i * 2U], &hi) ||
+        !parse_hex_nibble(hex[i * 2U + 1U], &lo)) {
+      return false;
+    }
+    key_out[i] = (uint8_t)((hi << 4) | lo);
+  }
+  *has_key = true;
+  return true;
+}
+
 static bool parse_optional_format(
     const struct capnweb_value *object,
     enum iterate_kit_audio_format default_format,
-    bool allow_wav,
+    bool allow_url_formats,
     enum iterate_kit_audio_format *out) {
   char name[16];
   size_t len = 0U;
@@ -35,8 +83,12 @@ static bool parse_optional_format(
     *out = ITERATE_KIT_AUDIO_FORMAT_IMA_ADPCM;
     return true;
   }
-  if (allow_wav && strcmp(name, "wav") == 0) {
+  if (allow_url_formats && strcmp(name, "wav") == 0) {
     *out = ITERATE_KIT_AUDIO_FORMAT_WAV_PCM16;
+    return true;
+  }
+  if (allow_url_formats && strcmp(name, "ogg") == 0) {
+    *out = ITERATE_KIT_AUDIO_FORMAT_OGG_VORBIS;
     return true;
   }
   return false;
@@ -154,11 +206,12 @@ static enum capnweb_status play_url(
       !parse_optional_format(
           &object, ITERATE_KIT_AUDIO_FORMAT_WAV_PCM16, true, &request.format) ||
       !parse_optional_priority(
-          &object, ITERATE_KIT_AUDIO_PRIORITY_ANNOUNCEMENT, &request.priority)) {
+          &object, ITERATE_KIT_AUDIO_PRIORITY_ANNOUNCEMENT, &request.priority) ||
+      !parse_optional_aes_key_hex(&object, &request.has_aes_key, request.aes_key)) {
     return capnweb_reply_set_error(
         reply,
         "TypeError",
-        "speaker.playUrl needs {url, format?, priority?}");
+        "speaker.playUrl needs {url, format?, priority?, aesKeyHex?}");
   }
   if (!iterate_kit_audio_url_allowed(url, speaker->driver.mind_host)) {
     return capnweb_reply_set_error(
@@ -187,9 +240,9 @@ static enum capnweb_status play_pcm(
     struct capnweb_reply *reply) {
   struct iterate_kit_speaker *speaker = context;
   struct capnweb_value object = {0};
-  /* Single-threaded peer dispatch; keep large scratch buffers off the stack. */
-  static char encoded[ITERATE_KIT_SPEAKER_PCM_BASE64_CAPACITY];
-  static uint8_t decoded[ITERATE_KIT_SPEAKER_PCM_DECODED_CAPACITY];
+  /* Single-threaded peer dispatch; keep large scratch buffers in PSRAM on ESP32. */
+  SPEAKER_SCRATCH_ATTR static char encoded[ITERATE_KIT_SPEAKER_PCM_BASE64_CAPACITY];
+  SPEAKER_SCRATCH_ATTR static uint8_t decoded[ITERATE_KIT_SPEAKER_PCM_DECODED_CAPACITY];
   size_t encoded_length = 0U;
   size_t decoded_length = 0U;
   struct iterate_kit_speaker_play_pcm_request request = {0};

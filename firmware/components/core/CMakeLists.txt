@@ -1,4 +1,5 @@
 set(ITERATE_KIT_CORE_SOURCES
+  src/acoustic_rx.c
   src/announcer.c
   src/audio_player.c
   src/base64.c
@@ -15,6 +16,7 @@ set(ITERATE_KIT_CORE_SOURCES
   src/itx_mount.c
   src/itx_outbox_sender.c
   src/peer.c
+  src/provisioning_frame.c
   src/retry_gate.c
   src/session_grammar.c
   src/spsc_ring.c

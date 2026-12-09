@@ -82,6 +82,13 @@ void iterate_kit_fake_platform_drain_control_outbox(void);
 /** Restarts the loop asked the transport for. */
 size_t iterate_kit_fake_platform_restarts_requested(void);
 
+/** Simulate an unprovisioned device on boot. */
+void iterate_kit_fake_platform_set_unprovisioned(bool unprovisioned);
+
+/** Read back the configuration last written by `iterate_kit_platform_write_provisioning`. */
+bool iterate_kit_fake_platform_written_configuration(
+    struct iterate_kit_configuration *out);
+
 #ifdef __cplusplus
 }
 #endif

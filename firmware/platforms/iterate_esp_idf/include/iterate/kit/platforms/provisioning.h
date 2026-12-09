@@ -27,6 +27,7 @@ enum iterate_kit_platform_provisioning_status {
   ITERATE_KIT_PLATFORM_PROVISIONING_PARTITION_TOO_SMALL,
   ITERATE_KIT_PLATFORM_PROVISIONING_MMAP_FAILED,
   ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED,
+  ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
 };
 
 /**
@@ -56,6 +57,16 @@ struct iterate_kit_platform_provisioning_result {
 struct iterate_kit_platform_provisioning_result
 iterate_kit_platform_read_provisioning(
     struct iterate_kit_configuration *configuration);
+
+/**
+ * Encodes `configuration` as an ITERKIT1 image, self-verifies it before
+ * touching flash, erases and writes the `iterate_kit` partition, and clears
+ * any stale rotated refresh token in NVS. Shared by acoustic provisioning and
+ * any future SoftAP/BLE provisioning transport.
+ */
+struct iterate_kit_platform_provisioning_result
+iterate_kit_platform_write_provisioning(
+    const struct iterate_kit_configuration *configuration);
 
 /** Stable human-readable classification for boot logs; never returns NULL. */
 const char *iterate_kit_platform_provisioning_status_name(

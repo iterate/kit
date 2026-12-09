@@ -438,7 +438,7 @@ static const char *without_end_spaces(const char *name, size_t *length) {
  */
 static void look_for_the_network_by_another_spelling(
     struct iterate_kit_itx_transport *transport) {
-  static wifi_ap_record_t networks[20];
+  EXT_RAM_BSS_ATTR static wifi_ap_record_t networks[20];
   uint16_t count = sizeof(networks) / sizeof(networks[0]);
   const struct iterate_kit_configuration *cfg = transport->options.configuration;
   const uint8_t slot_count = wifi_network_count(cfg);

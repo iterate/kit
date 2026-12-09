@@ -11,6 +11,9 @@ set(SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.defaults;sdkconfig.d
 if(DEFINED ENV{ITERATE_KIT_QEMU})
   list(APPEND SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.qemu")
 endif()
+if(DEFINED ENV{ITERATE_KIT_CUSTOM_WAKE_WORD})
+  list(APPEND SDKCONFIG_DEFAULTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig.custom-wakeword")
+endif()
 set(ITERATE_KIT_FIRMWARE_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 list(APPEND EXTRA_COMPONENT_DIRS
   "${ITERATE_KIT_FIRMWARE_ROOT}/platforms/iterate_esp_idf/components/board"

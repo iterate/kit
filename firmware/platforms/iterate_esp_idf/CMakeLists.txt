@@ -1,5 +1,6 @@
 idf_component_register(
   SRCS
+    audio_url_stream.c
     configuration.c
     device_audio_ws.c
     esp_tls_stream.c
@@ -10,9 +11,11 @@ idf_component_register(
   INCLUDE_DIRS include
   REQUIRES
     app_update
+    audio
     core
     esp_app_format
     esp_event
+    esp_http_client
     esp_https_ota
     esp_netif
     esp_partition

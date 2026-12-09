@@ -77,6 +77,8 @@ struct iterate_kit_conversation_visual_state {
   bool media_failed;
   /** Incoming call is ringing on this device (awaiting button pickup). */
   bool ringing;
+  /** Listening for an acoustic setup/reprovisioning chirp (royal-blue pulse). */
+  bool provisioning_listening;
   /** Hardware microphone rail is cut: steady dim red, except during a fault. */
   bool microphone_muted;
   /**

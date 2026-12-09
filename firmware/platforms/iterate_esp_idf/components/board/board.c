@@ -377,7 +377,7 @@ static void present(void *context, const struct iterate_kit_voice_view *value) {
 #ifdef CONFIG_ITERATE_KIT_WAKE_WORD
   if (board->wake_word != NULL) iterate_kit_wake_word_set_enabled(
       !microphone_muted &&
-      !view.call_active && !view.wants_call);
+      !view.call_active && !view.wants_call && !view.provisioning_listening);
 #endif
   if (board->ring.pixels != 0U) {
     struct iterate_kit_conversation_visual_state lights;
@@ -424,10 +424,19 @@ static void poll(void *context, struct iterate_kit_voice_intent *out) {
     iterate_kit_board_inject_press();
   }
 #endif
+  bool enter_provisioning = out->enter_provisioning;
   if (board->button.gpio >= 0) {
+    static bool hold_fired;
     const bool pressed = (gpio_get_level(board->button.gpio) == 0) == board->button.active_low;
     iterate_kit_button_update(&button, pressed, now_ms);
     gestures.pressed = iterate_kit_button_take_press(&button);
+    if (!button.debounced_pressed) {
+      hold_fired = false;
+    } else if (button.armed_after_release && !hold_fired &&
+               now_ms - button.changed_at_ms >= 3000U) {
+      hold_fired = true;
+      enter_provisioning = true;
+    }
   }
   if (board->read_gestures != NULL) board->read_gestures(&gestures);
   iterate_kit_board_apply_gestures(
@@ -438,6 +447,7 @@ static void poll(void *context, struct iterate_kit_voice_intent *out) {
     .end_call = microphone_muted ? (view.call_active || view.wants_call) : actions.end_call,
     .microphone_muted = microphone_muted,
     .wake_word = heard_wake_word,
+    .enter_provisioning = enter_provisioning,
   };
   /* A start the loop answers out loud ("Hello!", or why it cannot talk) gets no chime as well. */
   const bool answered = heard_wake_word ? view.voice_answers_wake_word : view.voice_answers_press;

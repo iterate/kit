@@ -8,7 +8,7 @@
 
 enum {
   TOKEN_CAPACITY = 64,
-  CALL_CAPACITY = 4,
+  CALL_CAPACITY = 8,
   OUTPUT_CAPACITY = 128,
   CAPTURE_CAPACITY = 8,
   MESSAGE_CAPACITY = 1024,
@@ -35,6 +35,8 @@ struct fixture {
   char last_url[ITERATE_KIT_SPEAKER_URL_CAPACITY];
   enum iterate_kit_audio_format last_format;
   enum iterate_kit_audio_priority last_priority;
+  bool last_has_aes_key;
+  uint8_t last_aes_key[16];
   int play_pcm_calls;
   uint8_t last_pcm[64];
   size_t last_pcm_len;
@@ -63,6 +65,8 @@ static enum iterate_kit_status fake_play_url(
   strcpy(f->last_url, req->url);
   f->last_format = req->format;
   f->last_priority = req->priority;
+  f->last_has_aes_key = req->has_aes_key;
+  memcpy(f->last_aes_key, req->aes_key, sizeof(f->last_aes_key));
   return f->next_status;
 }
 
@@ -163,6 +167,24 @@ static void play_url_validates_and_forwards(void) {
                     "[{\"url\":\"https://evil.example/tts.wav\"}]"),
              "[\"reject\",3,[\"error\",\"RangeError\"", 31U) == 0);
   assert(f.play_url_calls == 2);
+
+  /* Ogg Vorbis + optional 32-hex-char Spotify AES-128-CTR key. */
+  assert(strcmp(
+             invoke(&f, 4, "playUrl",
+                    "[{\"url\":\"https://iterate.templestein.family/music/1.ogg\",\"format\":\"ogg\",\"priority\":\"music\",\"aesKeyHex\":\"00112233445566778899aabbccddeeff\"}]"),
+             "[\"resolve\",4,true]") == 0);
+  assert(f.play_url_calls == 3);
+  assert(f.last_format == ITERATE_KIT_AUDIO_FORMAT_OGG_VORBIS);
+  assert(f.last_priority == ITERATE_KIT_AUDIO_PRIORITY_MUSIC);
+  assert(f.last_has_aes_key);
+  assert(f.last_aes_key[0] == 0x00U && f.last_aes_key[15] == 0xffU);
+
+  /* Invalid aesKeyHex rejected. */
+  assert(strncmp(
+             invoke(&f, 5, "playUrl",
+                    "[{\"url\":\"https://iterate.templestein.family/music/1.ogg\",\"format\":\"ogg\",\"aesKeyHex\":\"short\"}]"),
+             "[\"reject\",5,[\"error\",\"TypeError\"", 30U) == 0);
+  assert(f.play_url_calls == 3);
 }
 
 static void play_pcm_decodes_base64_and_enforces_alignment(void) {

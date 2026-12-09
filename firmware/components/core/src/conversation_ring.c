@@ -62,6 +62,26 @@ void iterate_kit_conversation_ring_animate(
     return;
   }
 
+  /* Acoustic provisioning listening: unmistakable deep royal-blue whole-ring
+   * breathing pulse (~0.7 Hz, pure blue with zero red — distinct from comets,
+   * emerald ringing arcs, and crimson fault pulse). */
+  if (state->provisioning_listening) {
+    animation->microphone = 0.0f;
+    animation->speaker = 0.0f;
+    animation->presence = 0.0f;
+    const float phase = (float)(now_ms % 1400U) * (6.2831853f / 1400.0f);
+    const float pulse = 0.5f - 0.5f * cosf(phase);
+    const struct iterate_kit_rgb8 colour = {
+      0U,
+      clamp_u8(2.0f + 6.0f * pulse),
+      clamp_u8(10.0f + 38.0f * pulse),
+    };
+    for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
+      pixels[i] = colour;
+    }
+    return;
+  }
+
   /* Incoming call ringing: unmistakable dual bright cyan-emerald rotating arcs pulsing at 2 Hz. */
   if (state->ringing) {
     animation->microphone = 0.0f;

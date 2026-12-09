@@ -48,6 +48,12 @@ int main(void) {
     /* A speaking screen cannot invent a stale speaker level after the tap dries. */
     {{.screen = ITERATE_KIT_VOICE_SCREEN_SPEAKING, .fault = true},
      {.media_failed = true}},
+    /* Acoustic provisioning listening shows unmistakable royal-blue pulse even
+     * if credential_refused triggered it. */
+    {{.wifi_connected = true, .credential_refused = true,
+      .provisioning_listening = true},
+     {.network = ITERATE_KIT_NETWORK_CONNECTING, .wifi_connected = true,
+      .provisioning_listening = true}},
     /* A stale screen cue cannot claim capture after the gate has closed. */
     {{.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING, .microphone_peak = 1234},
      {.microphone_peak = 1234}},
@@ -63,6 +69,7 @@ int main(void) {
     assert(actual.conversation_active == expected->conversation_active);
     assert(actual.media_ready == expected->media_ready);
     assert(actual.media_failed == expected->media_failed);
+    assert(actual.provisioning_listening == expected->provisioning_listening);
     assert(actual.microphone_listening == expected->microphone_listening);
     assert(actual.microphone_peak == expected->microphone_peak);
     assert(actual.speaker_peak == expected->speaker_peak);

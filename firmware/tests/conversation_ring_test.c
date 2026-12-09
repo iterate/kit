@@ -157,9 +157,28 @@ static void boot_wifi_and_iterate_connect_states_are_distinct(void) {
   assert(e500[0].red > e0[0].red && e0[0].red > 5U && e500[0].blue == 0U);
 }
 
+static void provisioning_listening_is_unmistakable_royal_blue_pulse(void) {
+  struct iterate_kit_conversation_visual_state state = {
+    .provisioning_listening = true,
+  };
+  struct iterate_kit_conversation_ring animation = {0};
+  struct iterate_kit_rgb8 trough[12], peak[12];
+  iterate_kit_conversation_ring_animate(&animation, &state, 0U, trough);
+  iterate_kit_conversation_ring_animate(&animation, &state, 700U, peak);
+  for (unsigned int i = 0U; i < 12U; ++i) {
+    assert(trough[i].red == 0U && peak[i].red == 0U);
+    assert(trough[i].blue > trough[i].green && peak[i].blue > peak[i].green);
+    assert(peak[i].blue > trough[i].blue + 20U);
+    assert(peak[i].blue <= 48U);
+    /* Whole-ring uniform breathing pulse (not a comet). */
+    assert(peak[i].blue == peak[0].blue && peak[i].green == peak[0].green);
+  }
+}
+
 int main(void) {
   ready_is_a_still_faint_white_ring();
   boot_wifi_and_iterate_connect_states_are_distinct();
+  provisioning_listening_is_unmistakable_royal_blue_pulse();
   capture_stays_visible_before_connection_and_between_words();
   both_audio_sources_contribute_and_decay_gently();
   closed_capture_and_ended_calls_discard_audio_history();

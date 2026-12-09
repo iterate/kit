@@ -493,3 +493,190 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
   }
   return ITERATE_KIT_CONFIGURATION_OK;
 }
+
+static void write_u16_le(uint8_t *bytes, uint16_t value) {
+  bytes[0] = (uint8_t)(value & UINT16_C(0xff));
+  bytes[1] = (uint8_t)((value >> 8U) & UINT16_C(0xff));
+}
+
+static void write_u32_le(uint8_t *bytes, uint32_t value) {
+  bytes[0] = (uint8_t)(value & UINT32_C(0xff));
+  bytes[1] = (uint8_t)((value >> 8U) & UINT32_C(0xff));
+  bytes[2] = (uint8_t)((value >> 16U) & UINT32_C(0xff));
+  bytes[3] = (uint8_t)((value >> 24U) & UINT32_C(0xff));
+}
+
+static enum iterate_kit_configuration_error encode_fail(
+    uint8_t *image,
+    size_t image_capacity,
+    size_t *encoded_size,
+    enum iterate_kit_configuration_error error) {
+  if (image != NULL && image_capacity > 0U) {
+    memset(image, 0xff, image_capacity);
+  }
+  if (encoded_size != NULL) {
+    *encoded_size = 0U;
+  }
+  return error;
+}
+
+static bool append_tlv_bytes(
+    uint8_t *payload,
+    size_t payload_capacity,
+    size_t *offset,
+    uint8_t tag,
+    const uint8_t *value,
+    size_t length) {
+  if (length > UINT16_MAX ||
+      *offset > payload_capacity ||
+      payload_capacity - *offset < CONFIGURATION_FIELD_HEADER_SIZE + length) {
+    return false;
+  }
+  payload[*offset] = tag;
+  write_u16_le(payload + *offset + 1U, (uint16_t)length);
+  if (length > 0U) {
+    memcpy(payload + *offset + CONFIGURATION_FIELD_HEADER_SIZE, value, length);
+  }
+  *offset += CONFIGURATION_FIELD_HEADER_SIZE + length;
+  return true;
+}
+
+static bool append_tlv_string(
+    uint8_t *payload,
+    size_t payload_capacity,
+    size_t *offset,
+    uint8_t tag,
+    const char *value,
+    size_t max_capacity,
+    bool allow_empty) {
+  const size_t length = strnlen(value, max_capacity);
+  if (length >= max_capacity || (!allow_empty && length == 0U)) {
+    return false;
+  }
+  return append_tlv_bytes(
+      payload, payload_capacity, offset, tag, (const uint8_t *)value, length);
+}
+
+enum iterate_kit_configuration_error iterate_kit_configuration_encode(
+    const struct iterate_kit_configuration *configuration,
+    uint8_t *image,
+    size_t image_capacity,
+    size_t *encoded_size) {
+  uint8_t *payload;
+  size_t payload_capacity;
+  size_t payload_size = 0U;
+  uint32_t crc;
+  const char *voice_name;
+
+  if (configuration == NULL || image == NULL) {
+    return encode_fail(
+        image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_ARGUMENT);
+  }
+  if (image_capacity <= ITERATE_KIT_CONFIGURATION_HEADER_SIZE) {
+    return encode_fail(
+        image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_TRUNCATED);
+  }
+  if (!valid_base_url(configuration->os_base_url)) {
+    return encode_fail(
+        image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+  }
+
+  memset(image, 0xff, image_capacity);
+  payload = image + ITERATE_KIT_CONFIGURATION_HEADER_SIZE;
+  payload_capacity = image_capacity - ITERATE_KIT_CONFIGURATION_HEADER_SIZE;
+
+  if (!append_tlv_string(
+          payload, payload_capacity, &payload_size,
+          CONFIGURATION_FIELD_WIFI_SSID,
+          configuration->wifi_ssid, sizeof(configuration->wifi_ssid), false) ||
+      !append_tlv_string(
+          payload, payload_capacity, &payload_size,
+          CONFIGURATION_FIELD_WIFI_PASSWORD,
+          configuration->wifi_password, sizeof(configuration->wifi_password), true) ||
+      !append_tlv_string(
+          payload, payload_capacity, &payload_size,
+          CONFIGURATION_FIELD_OS_BASE_URL,
+          configuration->os_base_url, sizeof(configuration->os_base_url), false)) {
+    return encode_fail(
+        image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+  }
+
+  if (configuration->platform == ITERATE_KIT_CONFIGURATION_PLATFORM_MIND) {
+    if (!append_tlv_string(
+            payload, payload_capacity, &payload_size,
+            CONFIGURATION_FIELD_OAUTH_CLIENT_ID,
+            configuration->oauth_client_id, sizeof(configuration->oauth_client_id), false) ||
+        !append_tlv_string(
+            payload, payload_capacity, &payload_size,
+            CONFIGURATION_FIELD_OAUTH_REFRESH_TOKEN,
+            configuration->oauth_refresh_token, sizeof(configuration->oauth_refresh_token), false)) {
+      return encode_fail(
+          image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+    }
+  } else if (configuration->platform == ITERATE_KIT_CONFIGURATION_PLATFORM_PROJECT) {
+    if (!valid_project_id(configuration->project_id) ||
+        !append_tlv_string(
+            payload, payload_capacity, &payload_size,
+            CONFIGURATION_FIELD_PROJECT_ID,
+            configuration->project_id, sizeof(configuration->project_id), false) ||
+        !append_tlv_string(
+            payload, payload_capacity, &payload_size,
+            CONFIGURATION_FIELD_PROJECT_API_KEY,
+            configuration->project_api_key, sizeof(configuration->project_api_key), false)) {
+      return encode_fail(
+          image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+    }
+  } else {
+    return encode_fail(
+        image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+  }
+
+  voice_name = iterate_kit_status_voice_name(
+      (enum iterate_kit_status_voice)configuration->status_voice);
+  if (strcmp(voice_name, "unknown") != 0) {
+    if (!append_tlv_bytes(
+            payload, payload_capacity, &payload_size,
+            CONFIGURATION_FIELD_STATUS_VOICE,
+            (const uint8_t *)voice_name, strlen(voice_name))) {
+      return encode_fail(
+          image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_TRUNCATED);
+    }
+  }
+
+  if (configuration->wifi_network_count > 1U) {
+    const size_t max_count = configuration->wifi_network_count > ITERATE_KIT_WIFI_MAX_NETWORKS
+                                 ? (size_t)ITERATE_KIT_WIFI_MAX_NETWORKS
+                                 : (size_t)configuration->wifi_network_count;
+    for (size_t i = 1U; i < max_count; ++i) {
+      const struct iterate_kit_wifi_network *net = &configuration->wifi_networks[i];
+      const size_t ssid_len = strnlen(net->ssid, sizeof(net->ssid));
+      const size_t pass_len = strnlen(net->password, sizeof(net->password));
+      uint8_t packed[1U + ITERATE_KIT_WIFI_SSID_CAPACITY + ITERATE_KIT_WIFI_PASSWORD_CAPACITY];
+      if (ssid_len == 0U || ssid_len >= sizeof(net->ssid) || pass_len >= sizeof(net->password)) {
+        return encode_fail(
+            image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_INVALID_VALUE);
+      }
+      packed[0] = (uint8_t)ssid_len;
+      memcpy(packed + 1U, net->ssid, ssid_len);
+      if (pass_len > 0U) {
+        memcpy(packed + 1U + ssid_len, net->password, pass_len);
+      }
+      if (!append_tlv_bytes(
+              payload, payload_capacity, &payload_size,
+              CONFIGURATION_FIELD_WIFI_NETWORK, packed, 1U + ssid_len + pass_len)) {
+        return encode_fail(
+            image, image_capacity, encoded_size, ITERATE_KIT_CONFIGURATION_TRUNCATED);
+      }
+    }
+  }
+
+  memcpy(image, configuration_magic_prefix, sizeof(configuration_magic_prefix));
+  image[sizeof(configuration_magic_prefix)] = (uint8_t)'1';
+  write_u32_le(image + 8U, (uint32_t)payload_size);
+  crc = configuration_crc32(payload, payload_size);
+  write_u32_le(image + 12U, crc);
+  if (encoded_size != NULL) {
+    *encoded_size = ITERATE_KIT_CONFIGURATION_HEADER_SIZE + payload_size;
+  }
+  return ITERATE_KIT_CONFIGURATION_OK;
+}

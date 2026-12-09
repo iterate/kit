@@ -31,11 +31,13 @@ static void run(void *context) {
           status.milliamps, (unsigned long)status.contracts);
       previous = status.state;
     }
-    /* Failed is terminal until reboot; once READY, 50 ms polling avoids
-     * preempting WebRTC/audio at priority 10 every 2 ms. */
+    /* Failed is terminal until reboot. Keep polling within USB-PD's 24-30 ms
+     * tSenderResponse window even after READY (a MacBook host sends post-contract
+     * GET_SINK_CAP / DR_SWAP right after PS_RDY; sleeping 50 ms misses the reply
+     * deadline and causes the host to issue a Hard Reset that cuts VBUS / BOD). */
     const uint32_t poll_ms =
         status.state == ITERATE_KIT_PD_FAILED ? 1000U :
-        status.state == ITERATE_KIT_PD_READY ? 50U : 2U;
+        status.state == ITERATE_KIT_PD_READY ? 10U : 2U;
     const TickType_t ticks = pdMS_TO_TICKS(poll_ms);
     vTaskDelay(ticks > 0 ? ticks : 1);
   }

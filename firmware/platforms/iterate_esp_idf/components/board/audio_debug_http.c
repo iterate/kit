@@ -246,7 +246,7 @@ static esp_err_t send_ring_snapshot(httpd_req_t *req, int mode) {
     return ESP_FAIL;
   }
 
-  static int16_t chunk[512]; /* 256 stereo frames or 512 mono frames = 1024 bytes */
+  EXT_RAM_BSS_ATTR static int16_t chunk[512]; /* 256 stereo frames or 512 mono frames = 1024 bytes */
   const uint32_t step = (mode == 0) ? 256U : 512U;
   for (uint32_t off = 0U; off < frames; off += step) {
     const uint32_t n = (frames - off) < step ? (frames - off) : step;

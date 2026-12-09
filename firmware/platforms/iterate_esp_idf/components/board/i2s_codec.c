@@ -599,8 +599,8 @@ static void table_amplifier_sound(uint32_t bytes) {
  */
 static enum iterate_kit_status read_channels(void *context, int16_t *samples, size_t count) {
   (void)context;
-  static int32_t words[320 * 6];
-  static int16_t raw[320];
+  EXT_RAM_BSS_ATTR static int32_t words[320 * 6];
+  EXT_RAM_BSS_ATTR static int16_t raw[320];
   const size_t frames = count * channel_facts.capture_shape.ratio;
   const size_t bytes = iterate_kit_pcm_bytes_for_frames(&channel_facts.capture_shape, frames);
   size_t read = 0U;
@@ -632,7 +632,7 @@ static enum iterate_kit_status read_channels(void *context, int16_t *samples, si
 static enum iterate_kit_status write_channels(void *context, const int16_t *samples, size_t count) {
   (void)context;
   iterate_kit_audio_debug_tap_spk(samples, count);
-  static int32_t words[320 * 6];
+  EXT_RAM_BSS_ATTR static int32_t words[320 * 6];
   static struct iterate_kit_pcm_playback_resampler resampler;
   size_t bytes = 0U;
   if (iterate_kit_pcm_expand_playback_shape(&channel_facts.playback_shape, &resampler,

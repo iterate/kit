@@ -26,6 +26,9 @@ struct iterate_kit_speaker_play_url_request {
   const char *url;
   enum iterate_kit_audio_format format;
   enum iterate_kit_audio_priority priority;
+  /** Optional 16-byte Spotify AES-128-CTR key (from `aesKeyHex` on `format: "ogg"`). */
+  bool has_aes_key;
+  uint8_t aes_key[16];
 };
 
 struct iterate_kit_speaker_play_pcm_request {

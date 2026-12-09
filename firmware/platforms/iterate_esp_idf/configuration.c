@@ -135,8 +135,83 @@ const char *iterate_kit_platform_provisioning_status_name(
       return "flash map failed";
     case ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED:
       return "decode failed";
+    case ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED:
+      return "flash write failed";
   }
   return "unknown ESP configuration status";
+}
+
+struct iterate_kit_platform_provisioning_result
+iterate_kit_platform_write_provisioning(
+    const struct iterate_kit_configuration *configuration) {
+  const esp_partition_t *partition;
+  static uint8_t image[4096];
+  struct iterate_kit_configuration check;
+  enum iterate_kit_configuration_error encode_error;
+  enum iterate_kit_configuration_error decode_error;
+  esp_err_t flash_error;
+  nvs_handle_t handle;
+
+  if (configuration == NULL) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_INVALID_ARGUMENT,
+        ITERATE_KIT_CONFIGURATION_INVALID_ARGUMENT,
+        0);
+  }
+  partition = esp_partition_find_first(
+      (esp_partition_type_t)ITERATE_KIT_PARTITION_TYPE,
+      (esp_partition_subtype_t)ITERATE_KIT_PARTITION_SUBTYPE,
+      iterate_kit_partition_label);
+  if (partition == NULL) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_PARTITION_NOT_FOUND,
+        ITERATE_KIT_CONFIGURATION_INVALID_ARGUMENT,
+        0);
+  }
+  if (partition->size < sizeof(image)) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_PARTITION_TOO_SMALL,
+        ITERATE_KIT_CONFIGURATION_TRUNCATED,
+        0);
+  }
+
+  /* Encode and self-verify before erasing flash so an invalid config never
+   * wipes a working partition. */
+  encode_error = iterate_kit_configuration_encode(
+      configuration, image, sizeof(image), NULL);
+  if (encode_error != ITERATE_KIT_CONFIGURATION_OK) {
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED, encode_error, 0);
+  }
+  decode_error = iterate_kit_configuration_decode(&check, image, sizeof(image));
+  memset(&check, 0, sizeof(check));
+  if (decode_error != ITERATE_KIT_CONFIGURATION_OK) {
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED, decode_error, 0);
+  }
+
+  flash_error = esp_partition_erase_range(partition, 0U, sizeof(image));
+  if (flash_error == ESP_OK) {
+    flash_error = esp_partition_write(partition, 0U, image, sizeof(image));
+  }
+  memset(image, 0, sizeof(image));
+  if (flash_error != ESP_OK) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
+        ITERATE_KIT_CONFIGURATION_OK,
+        (int32_t)flash_error);
+  }
+
+  /* Clear any rotated refresh token left over from a previous grant. */
+  if (nvs_open("iterate_token", NVS_READWRITE, &handle) == ESP_OK) {
+    (void)nvs_erase_all(handle);
+    (void)nvs_commit(handle);
+    nvs_close(handle);
+  }
+  return result(
+      ITERATE_KIT_PLATFORM_PROVISIONING_OK, ITERATE_KIT_CONFIGURATION_OK, 0);
 }
 
 /*

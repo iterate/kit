@@ -37,6 +37,11 @@ enum iterate_kit_audio_format {
   ITERATE_KIT_AUDIO_FORMAT_WAV_PCM16 = 1,
   /** Raw 4-bit IMA ADPCM (16 kHz mono, 64 kbps, low nibble first). */
   ITERATE_KIT_AUDIO_FORMAT_IMA_ADPCM = 2,
+  /**
+   * Ogg Vorbis stream (plain or Spotify AES-128-CTR encrypted), decoded
+   * on-demand in PSRAM by `iterate_kit_ogg_stream` and emitted as PCM16.
+   */
+  ITERATE_KIT_AUDIO_FORMAT_OGG_VORBIS = 3,
 };
 
 enum iterate_kit_audio_arbitration {

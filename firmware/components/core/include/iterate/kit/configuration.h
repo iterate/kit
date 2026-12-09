@@ -126,6 +126,21 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
     const uint8_t *image,
     size_t image_size);
 
+/**
+ * Encodes a validated configuration into one complete ITERKIT1 image (16-byte
+ * header + TLV payload, padded with 0xff to `image_capacity`). Matches
+ * `src/firmware/config-image.ts` byte-for-byte with zero heap allocations.
+ *
+ * All provisioning transports (USB flasher, acoustic provisioning, future
+ * SoftAP/BLE) share this single encoder so flash images are always consistent.
+ * On failure `image` is filled with 0xff and `*encoded_size` (if non-NULL) is 0.
+ */
+enum iterate_kit_configuration_error iterate_kit_configuration_encode(
+    const struct iterate_kit_configuration *configuration,
+    uint8_t *image,
+    size_t image_capacity,
+    size_t *encoded_size);
+
 /** The status-voice field's name for `voice` ("greensleeves", "off", ...). */
 const char *iterate_kit_status_voice_name(enum iterate_kit_status_voice voice);
 
