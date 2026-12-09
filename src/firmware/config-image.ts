@@ -28,16 +28,11 @@ const fieldWifiNetwork = 9;
 export const WIFI_MAX_NETWORKS = 8;
 
 /**
- * How a board says its connection status out loud before it reaches iterate: sung to a tune, spoken,
- * or not at all. The values are the names `configuration.c` decodes; a name the firmware does not know
- * sings Greensleeves. Kit's form picks "spoken" by default, so a board sings only when asked to.
+ * How a board says its connection status out loud before it reaches iterate:
+ * spoken prompts or silent.
  */
 export const statusVoices = [
-  { value: "greensleeves", label: "Greensleeves" },
-  { value: "daisy-bell", label: "Daisy Bell" },
-  { value: "auld-lang-syne", label: "Auld Lang Syne" },
-  { value: "lass-of-aughrim", label: "The Lass of Aughrim" },
-  { value: "spoken", label: "Spoken, no tune" },
+  { value: "spoken", label: "Spoken" },
   { value: "off", label: "Off" },
 ] as const;
 

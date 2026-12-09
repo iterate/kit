@@ -273,20 +273,26 @@ static bool rs88_64_decode(const uint8_t received[ACOUSTIC_TOTAL_BYTES],
 
 /* ---------- Tone extraction & fixed-64B protocol decoder ---------- */
 
-static uint8_t argmax_band(const float *fft_buf, int base_bin) {
+static uint8_t argmax_band(const float *fft_buf, int base_bin, float *out_snr) {
   uint8_t best = 0U;
   const float r0 = fft_buf[2 * base_bin];
   const float i0 = fft_buf[2 * base_bin + 1];
   float best_mag = r0 * r0 + i0 * i0;
+  float sum_mag = best_mag;
   for (int b = 1; b < 16; ++b) {
     const int idx = 2 * (base_bin + b);
     const float r = fft_buf[idx];
     const float im = fft_buf[idx + 1];
     const float mag = r * r + im * im;
+    sum_mag += mag;
     if (best_mag <= mag) {
       best_mag = mag;
       best = (uint8_t)b;
     }
+  }
+  if (out_snr != NULL) {
+    const float mean_mag = (sum_mag - best_mag) / 15.0f;
+    *out_snr = mean_mag > 1e-12f ? (best_mag / mean_mag) : 0.0f;
   }
   return best;
 }
@@ -320,7 +326,7 @@ static bool probe_latest_symbol(const struct iterate_kit_acoustic_rx *rx, int fr
 }
 
 static bool try_decode_protocol(
-    const struct iterate_kit_acoustic_rx *rx,
+    struct iterate_kit_acoustic_rx *rx,
     int frames_per_tx,
     uint8_t out_frame[ITERATE_KIT_ACOUSTIC_RX_FRAME_BYTES]) {
   if (!probe_latest_symbol(rx, frames_per_tx)) {
@@ -379,10 +385,16 @@ static bool try_decode_protocol(
     }
   }
 
+  const uint8_t pct = needed > 0 ? (uint8_t)((detected * 100) / needed) : 0U;
+  if (pct > rx->last_best_detected_pct) {
+    rx->last_best_detected_pct = pct;
+  }
   if (detected * 100 < needed * 65) {
     return false;
   }
+  rx->rs_attempts++;
   if (!rs88_64_decode(encoded, out_frame)) {
+    rx->rs_failures++;
     return false;
   }
   /* Reject the trivial all-zero RS codeword (can falsely match zero-padded
@@ -402,41 +414,75 @@ static bool process_frame_24k(
   float fft_buf[ACOUSTIC_FFT_N];
   const float inv_n = 2.0f * (float)M_PI / (float)ACOUSTIC_FFT_N;
   const float inv_scale = 0.5f / 32768.0f;
+  uint16_t peak_pcm = 0U;
   for (int i = 0; i < ACOUSTIC_FFT_N; ++i) {
+    const int32_t s = (int32_t)frame24[i];
+    const uint16_t a = (uint16_t)(s < 0 ? -s : s);
+    if (a > peak_pcm) peak_pcm = a;
     const float w = (1.0f - cosf(inv_n * (float)i)) * inv_scale;
     fft_buf[i] = (float)frame24[i] * w;
   }
+  rx->last_peak_pcm = peak_pcm;
 
   real_fft_512(fft_buf);
 
   uint8_t *slot = rx->ring[rx->head];
+  uint8_t tonal = 0U;
+  float snr_sum = 0.0f;
   for (int pair = 0; pair < 3; ++pair) {
-    const uint8_t lo = argmax_band(fft_buf, ACOUSTIC_FREQ_START + (pair * 2 + 0) * 16);
-    const uint8_t hi = argmax_band(fft_buf, ACOUSTIC_FREQ_START + (pair * 2 + 1) * 16);
+    float snr_lo = 0.0f;
+    float snr_hi = 0.0f;
+    const uint8_t lo = argmax_band(fft_buf, ACOUSTIC_FREQ_START + (pair * 2 + 0) * 16, &snr_lo);
+    const uint8_t hi = argmax_band(fft_buf, ACOUSTIC_FREQ_START + (pair * 2 + 1) * 16, &snr_hi);
     slot[pair] = (uint8_t)(lo | (uint8_t)(hi << 4U));
+    rx->last_bins[pair * 2 + 0] = lo;
+    rx->last_bins[pair * 2 + 1] = hi;
+    snr_sum += snr_lo + snr_hi;
+    if (snr_lo >= 12.0f) tonal++;
+    if (snr_hi >= 12.0f) tonal++;
   }
+  rx->tonal_bands = tonal;
+  const float avg_snr = snr_sum / 6.0f;
+  rx->last_band_snr_x10 = (uint16_t)(avg_snr > 6000.0f ? 60000.0f : avg_snr * 10.0f);
 
+  const uint16_t cur_slot = rx->head;
   rx->head = (uint16_t)((rx->head + 1U == ACOUSTIC_RING_FRAMES) ? 0U : (rx->head + 1U));
   if (rx->frames_seen < ACOUSTIC_RING_FRAMES) {
     rx->frames_seen++;
+  }
+
+  uint8_t matches = 0U;
+  if (rx->frames_seen >= 2U) {
+    const uint16_t prev = (uint16_t)(cur_slot == 0U ? (ACOUSTIC_RING_FRAMES - 1U) : (cur_slot - 1U));
+    for (int p = 0; p < 3; ++p) {
+      const uint8_t diff = (uint8_t)(rx->ring[cur_slot][p] ^ rx->ring[prev][p]);
+      if ((diff & 0x0fU) == 0U) matches++;
+      if ((diff & 0xf0U) == 0U) matches++;
+    }
+  }
+  rx->coherent_bands = matches;
+  if (peak_pcm >= 150U && tonal >= 3U && matches >= 3U) {
+    if (rx->signal_streak < 255U) rx->signal_streak++;
+    if (rx->signal_streak >= 3U) {
+      rx->hearing_signal = true;
+      rx->signal_hold_frames = 22U; /* ~470 ms hold so LED stays smooth between symbols */
+    }
+  } else {
+    rx->signal_streak = 0U;
+    if (rx->signal_hold_frames > 0U) {
+      rx->signal_hold_frames--;
+      if (rx->signal_hold_frames == 0U) {
+        rx->hearing_signal = false;
+      }
+    }
   }
 
   if ((rx->head & 1U) != 0U) {
     return false;
   }
 
-  if (rx->frames_seen >= 2U) {
-    const uint16_t prev1 = (uint16_t)(rx->head == 0U ? (ACOUSTIC_RING_FRAMES - 1U) : (rx->head - 1U));
-    const uint16_t prev2 = (uint16_t)(prev1 == 0U ? (ACOUSTIC_RING_FRAMES - 1U) : (prev1 - 1U));
-    int matches = 0;
-    for (int p = 0; p < 3; ++p) {
-      const uint8_t diff = (uint8_t)(rx->ring[prev1][p] ^ rx->ring[prev2][p]);
-      if ((diff & 0x0fU) == 0U) matches++;
-      if ((diff & 0xf0U) == 0U) matches++;
-    }
-    if (matches < 2) {
-      return false;
-    }
+  if (rx->frames_seen >= 2U && matches < 2U) {
+    return false;
   }
 
   static const int protocols[3] = {6, 9, 3};

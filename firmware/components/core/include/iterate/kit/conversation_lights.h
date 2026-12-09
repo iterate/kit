@@ -79,6 +79,10 @@ struct iterate_kit_conversation_visual_state {
   bool ringing;
   /** Listening for an acoustic setup/reprovisioning chirp (royal-blue pulse). */
   bool provisioning_listening;
+  /** Actively hearing an acoustic setup/reprovisioning sound (electric shimmer). */
+  bool provisioning_receiving;
+  /** Valid acoustic provisioning frame decoded & saved (celebratory green flash). */
+  bool provisioning_success;
   /** Hardware microphone rail is cut: steady dim red, except during a fault. */
   bool microphone_muted;
   /**

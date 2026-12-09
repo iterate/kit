@@ -37,6 +37,18 @@ struct iterate_kit_acoustic_rx {
   uint16_t frames_seen;
   uint32_t sample_rate_hz;
   uint8_t upsample_phase;
+  /* Live signal diagnostics & tone-activity detector for LED + USB debug. */
+  bool hearing_signal;
+  uint8_t tonal_bands;
+  uint8_t coherent_bands;
+  uint8_t signal_streak;
+  uint8_t signal_hold_frames;
+  uint8_t last_best_detected_pct;
+  uint8_t last_bins[6];
+  uint16_t last_peak_pcm;
+  uint16_t last_band_snr_x10;
+  uint32_t rs_attempts;
+  uint32_t rs_failures;
 };
 
 /**

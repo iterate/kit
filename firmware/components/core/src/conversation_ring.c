@@ -62,6 +62,49 @@ void iterate_kit_conversation_ring_animate(
     return;
   }
 
+  /* Celebratory green flash: valid acoustic provisioning payload decoded & saved! */
+  if (state->provisioning_success) {
+    animation->microphone = 0.0f;
+    animation->speaker = 0.0f;
+    animation->presence = 0.0f;
+    const float phase = (float)(now_ms % 280U) * (6.2831853f / 280.0f);
+    const float flash = 0.25f + 0.75f * (0.5f - 0.5f * cosf(phase));
+    const struct iterate_kit_rgb8 colour = {
+      0U,
+      clamp_u8(12.0f + 56.0f * flash),
+      clamp_u8(4.0f + 14.0f * flash),
+    };
+    for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
+      pixels[i] = colour;
+    }
+    return;
+  }
+
+  /* Actively hearing acoustic provisioning tones: exciting fast counter-rotating
+   * electric magenta / cyan / gold shimmer wave so the user immediately sees
+   * the board locked onto the setup sound. */
+  if (state->provisioning_receiving) {
+    animation->microphone = 0.0f;
+    animation->speaker = 0.0f;
+    animation->presence = 0.0f;
+    const float cw = (float)(now_ms % 550U) * (6.2831853f / 550.0f);
+    const float ccw = -(float)(now_ms % 750U) * (6.2831853f / 750.0f);
+    const float shimmer = 0.7f + 0.3f * sinf((float)(now_ms % 260U) * (6.2831853f / 260.0f));
+    for (uint8_t i = 0U; i < ITERATE_KIT_CONVERSATION_LIGHT_COUNT; ++i) {
+      const float angle = (float)i * (6.2831853f / 12.0f);
+      const float w1 = 0.5f + 0.5f * cosf(2.0f * (angle - cw));
+      const float w2 = 0.5f + 0.5f * cosf(3.0f * (angle - ccw));
+      const float peak1 = w1 * w1;
+      const float peak2 = w2 * w2;
+      pixels[i] = (struct iterate_kit_rgb8){
+        clamp_u8((4.0f + 54.0f * peak1 + 14.0f * peak2) * shimmer),
+        clamp_u8((4.0f + 48.0f * peak2 + 12.0f * peak1) * shimmer),
+        clamp_u8((12.0f + 56.0f * (peak1 * 0.6f + peak2 * 0.6f)) * shimmer),
+      };
+    }
+    return;
+  }
+
   /* Acoustic provisioning listening: unmistakable deep royal-blue whole-ring
    * breathing pulse (~0.7 Hz, pure blue with zero red — distinct from comets,
    * emerald ringing arcs, and crimson fault pulse). */

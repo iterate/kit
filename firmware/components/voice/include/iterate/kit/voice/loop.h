@@ -75,6 +75,10 @@ struct iterate_kit_voice_view {
   bool ringing;
   /** Listening for an acoustic setup/reprovisioning chirp (royal-blue pulse). */
   bool provisioning_listening;
+  /** Actively hearing an acoustic setup/reprovisioning sound (electric shimmer). */
+  bool provisioning_receiving;
+  /** Valid acoustic provisioning frame decoded & saved (celebratory green flash). */
+  bool provisioning_success;
   /**
    * A session the wake word starts gets a spoken answer from the loop ("Hello!",
    * or why it cannot talk), so the board plays no wake chime for it.

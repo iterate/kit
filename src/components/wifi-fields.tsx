@@ -2,7 +2,7 @@ import type { ComponentProps } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { EyeIcon, EyeOffIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { Button } from "#/components/ui/button.tsx";
-import { Field, FieldContent, FieldDescription, FieldLabel } from "#/components/ui/field.tsx";
+import { Field, FieldContent, FieldLabel } from "#/components/ui/field.tsx";
 import { Input } from "#/components/ui/input.tsx";
 import {
   InputGroup,
@@ -10,15 +10,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "#/components/ui/input-group.tsx";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "#/components/ui/select.tsx";
-import { isStatusVoice, statusVoices, type StatusVoice } from "../firmware/config-image.ts";
+import type { StatusVoice } from "../firmware/config-image.ts";
 
 export const horizontalFieldClassName =
   "grid gap-2 sm:grid-cols-[8.5rem_minmax(0,1fr)] sm:items-start sm:gap-4";
@@ -128,32 +120,6 @@ export function WifiFields() {
           </div>
         </div>
       ) : null}
-
-      <Field className={horizontalFieldClassName}>
-        <FieldLabel htmlFor="status-voice" className="sm:pt-2">
-          Status voice
-        </FieldLabel>
-        <FieldContent>
-          <Select name="status-voice" items={statusVoices} defaultValue="spoken">
-            <SelectTrigger id="status-voice" className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {statusVoices.map((voice) => (
-                  <SelectItem key={voice.value} value={voice.value}>
-                    {voice.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-          <FieldDescription>
-            How the board says “Connecting to Wi-Fi”, “Ready” and “Call ended”. A board with a wake
-            word also answers it with “Hello”.
-          </FieldDescription>
-        </FieldContent>
-      </Field>
     </>
   );
 }
@@ -184,9 +150,7 @@ export function readWifiFields(form: FormData): {
     navigator.credentials
       .store(new PasswordCredential({ id: wifi.ssid, password: wifi.password }))
       .catch((error: unknown) => console.warn("kit.wifi_not_saved", error));
-  const statusVoice = String(form.get("status-voice"));
-  if (!isStatusVoice(statusVoice)) throw new Error(`Unknown status voice ${statusVoice}`);
-  return { wifi, extraWifi, statusVoice };
+  return { wifi, extraWifi, statusVoice: "spoken" };
 }
 
 /** A password field with a show/hide button. Whether it shows lives in the query cache (like the

@@ -13,7 +13,7 @@ const configuration: DeviceConfiguration = {
     projectId: "prj_voice_lab",
     projectApiKey: "itxk_secret",
   },
-  statusVoice: "greensleeves",
+  statusVoice: "spoken",
 };
 
 test("normalizeOsBaseUrl: defaults a bare host to HTTPS", () => {
@@ -37,7 +37,7 @@ test("encodeDeviceConfiguration: writes fields the firmware's own decoder accept
   expect(fields.get(3)).toBe("https://os.iterate.com");
   expect(fields.get(4)).toBe("prj_voice_lab");
   expect(fields.get(5)).toBe("itxk_secret");
-  expect(fields.get(6)).toBe("greensleeves");
+  expect(fields.get(6)).toBe("spoken");
   // Every field the firmware requires, the status voice, and nothing it would reject.
   expect([...fields.keys()].sort()).toEqual([1, 2, 3, 4, 5, 6]);
 });
@@ -123,9 +123,9 @@ test("encodeDeviceConfiguration: rejects Wi-Fi and project identities that boot 
 
 test("encodeDeviceConfiguration: writes the status voice by the name configuration.c decodes", () => {
   const fields = decodeLikeFirmware(
-    encodeDeviceConfiguration({ ...configuration, statusVoice: "lass-of-aughrim" }, 512),
+    encodeDeviceConfiguration({ ...configuration, statusVoice: "off" }, 512),
   );
-  expect(fields.get(6)).toBe("lass-of-aughrim");
+  expect(fields.get(6)).toBe("off");
   expect(() =>
     encodeDeviceConfiguration(
       // @ts-expect-error a name the firmware does not know, as a stale page could send

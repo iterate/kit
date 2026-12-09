@@ -305,6 +305,7 @@ EXT_RAM_BSS_ATTR static struct {
   struct iterate_kit_provisioning_assembler provisioning_assembler;
   struct iterate_kit_configuration pending_configuration;
   _Atomic bool acoustic_listening;
+  _Atomic bool acoustic_hearing;
   _Atomic bool acoustic_receiving;
   _Atomic bool provisioning_ready;
   struct iterate_kit_itx_connection connection;
@@ -1944,6 +1945,15 @@ static enum iterate_kit_status bridge_copy_egress(
   return ITERATE_KIT_OK;
 }
 
+/* Optional unfiltered diagnostic mic tap (e.g. XMOS Slot 0 AGC without NS).
+ * Overridden by i2s_codec.c on ESP32 boards; returns 0 on host/other boards. */
+__attribute__((weak)) size_t iterate_kit_i2s_codec_copy_raw_mic(
+    int16_t *out, size_t max_samples) {
+  (void)out;
+  (void)max_samples;
+  return 0U;
+}
+
 /** One pass of the microphone. See the note on the playback step. */
 void iterate_kit_voice_loop_capture_step(void) {
   /*
@@ -1952,6 +1962,7 @@ void iterate_kit_voice_loop_capture_step(void) {
    */
   EXT_RAM_BSS_ATTR static int16_t near_chunk[FRAME_SAMPLES];
   EXT_RAM_BSS_ATTR static int16_t reference_chunk[FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t acoustic_raw_chunk[FRAME_SAMPLES];
   struct iterate_kit_voice_capture_meta meta;
   size_t sample_count = 0U;
   runtime.capture_generation_inflight = atomic_load_explicit(
@@ -1980,11 +1991,68 @@ void iterate_kit_voice_loop_capture_step(void) {
   }
   if (atomic_load_explicit(&runtime.acoustic_listening, memory_order_acquire)) {
     uint8_t acoustic_frame[ITERATE_KIT_ACOUSTIC_RX_FRAME_BYTES];
-    if (iterate_kit_acoustic_rx_feed_pcm16(
-            &runtime.acoustic_rx,
-            near_chunk,
-            sample_count,
-            acoustic_frame)) {
+    const bool prev_hearing = runtime.acoustic_rx.hearing_signal;
+    const bool using_raw =
+        iterate_kit_i2s_codec_copy_raw_mic(acoustic_raw_chunk, sample_count) == sample_count;
+    const int16_t *acoustic_src = using_raw ? acoustic_raw_chunk : near_chunk;
+    const bool decoded = iterate_kit_acoustic_rx_feed_pcm16(
+        &runtime.acoustic_rx,
+        acoustic_src,
+        sample_count,
+        acoustic_frame);
+    const bool now_hearing = runtime.acoustic_rx.hearing_signal;
+    if (now_hearing != prev_hearing) {
+      atomic_store_explicit(&runtime.acoustic_hearing, now_hearing, memory_order_release);
+      ESP_LOGI(
+          tag,
+          "[PROV-RX] %s peak=%u tonal=%u/6 coh=%u/6 snr=%u.%u best=%u%% rs_try=%lu rs_fail=%lu bins=[%x,%x,%x,%x,%x,%x]",
+          now_hearing ? "HEARING_TONES" : "TONES_ENDED",
+          (unsigned)runtime.acoustic_rx.last_peak_pcm,
+          (unsigned)runtime.acoustic_rx.tonal_bands,
+          (unsigned)runtime.acoustic_rx.coherent_bands,
+          (unsigned)(runtime.acoustic_rx.last_band_snr_x10 / 10U),
+          (unsigned)(runtime.acoustic_rx.last_band_snr_x10 % 10U),
+          (unsigned)runtime.acoustic_rx.last_best_detected_pct,
+          (unsigned long)runtime.acoustic_rx.rs_attempts,
+          (unsigned long)runtime.acoustic_rx.rs_failures,
+          (unsigned)runtime.acoustic_rx.last_bins[0],
+          (unsigned)runtime.acoustic_rx.last_bins[1],
+          (unsigned)runtime.acoustic_rx.last_bins[2],
+          (unsigned)runtime.acoustic_rx.last_bins[3],
+          (unsigned)runtime.acoustic_rx.last_bins[4],
+          (unsigned)runtime.acoustic_rx.last_bins[5]);
+      if (!now_hearing) {
+        runtime.acoustic_rx.last_best_detected_pct = 0U;
+      }
+    } else {
+      static uint32_t prov_log_tick = 0U;
+      prov_log_tick++;
+      /* ~320 ms cadence while hearing tones, or ~3 s cadence while searching for Wi-Fi. */
+      const bool should_log =
+          (now_hearing && (prov_log_tick % 16U) == 0U) ||
+          (!runtime.view.wifi_connected && (prov_log_tick % 150U) == 0U);
+      if (should_log) {
+        ESP_LOGI(
+            tag,
+            "[PROV-RX] %s peak=%u tonal=%u/6 coh=%u/6 snr=%u.%u best=%u%% rs_try=%lu rs_fail=%lu bins=[%x,%x,%x,%x,%x,%x]",
+            now_hearing ? "rx" : "idle",
+            (unsigned)runtime.acoustic_rx.last_peak_pcm,
+            (unsigned)runtime.acoustic_rx.tonal_bands,
+            (unsigned)runtime.acoustic_rx.coherent_bands,
+            (unsigned)(runtime.acoustic_rx.last_band_snr_x10 / 10U),
+            (unsigned)(runtime.acoustic_rx.last_band_snr_x10 % 10U),
+            (unsigned)runtime.acoustic_rx.last_best_detected_pct,
+            (unsigned long)runtime.acoustic_rx.rs_attempts,
+            (unsigned long)runtime.acoustic_rx.rs_failures,
+            (unsigned)runtime.acoustic_rx.last_bins[0],
+            (unsigned)runtime.acoustic_rx.last_bins[1],
+            (unsigned)runtime.acoustic_rx.last_bins[2],
+            (unsigned)runtime.acoustic_rx.last_bins[3],
+            (unsigned)runtime.acoustic_rx.last_bins[4],
+            (unsigned)runtime.acoustic_rx.last_bins[5]);
+      }
+    }
+    if (decoded) {
       const enum iterate_kit_provisioning_frame_status pstatus =
           iterate_kit_provisioning_assembler_feed(
               &runtime.provisioning_assembler,
@@ -2007,8 +2075,17 @@ void iterate_kit_voice_loop_capture_step(void) {
             tag,
             "[PROV] complete configuration decoded (ssid=%s)",
             runtime.pending_configuration.wifi_ssid);
+      } else {
+        ESP_LOGW(
+            tag,
+            "[PROV-RX] frame decoded by RS but rejected by assembler (status=%d magic=0x%02x 0x%02x)",
+            (int)pstatus,
+            (unsigned)acoustic_frame[0],
+            (unsigned)acoustic_frame[1]);
       }
     }
+  } else {
+    atomic_store_explicit(&runtime.acoustic_hearing, false, memory_order_release);
   }
   if (runtime.unprovisioned_mode) {
     return;
@@ -2758,13 +2835,13 @@ enum {
 static void status_voice_init(void) {
   const enum iterate_kit_status_voice voice =
       (enum iterate_kit_status_voice)runtime.configuration.status_voice;
-  runtime.status_voice.enabled =
-      runtime.board->play_clip != NULL && voice != ITERATE_KIT_STATUS_VOICE_OFF;
+  /* Offline IMA ADPCM prompts play through audio_player -> on_speaker_pcm directly. */
+  runtime.status_voice.enabled = (voice != ITERATE_KIT_STATUS_VOICE_OFF);
   const bool narrate = iterate_kit_platform_reset_by_person();
   iterate_kit_announcer_init(&runtime.status_voice.announcer, narrate, now_ms(NULL));
   ESP_LOGI(
       tag, "status prompts: %s (reset: %s)",
-      runtime.status_voice.enabled ? "wav-ready" : "off",
+      runtime.status_voice.enabled ? "adpcm-ready" : "off",
       iterate_kit_platform_reset_reason_name());
 }
 
@@ -2989,6 +3066,7 @@ bool iterate_kit_voice_loop_init(
   runtime.unprovisioned_mode = false;
   runtime.provisioning_mode_explicit = false;
   atomic_store_explicit(&runtime.acoustic_listening, false, memory_order_release);
+  atomic_store_explicit(&runtime.acoustic_hearing, false, memory_order_release);
   atomic_store_explicit(&runtime.acoustic_receiving, false, memory_order_release);
   atomic_store_explicit(&runtime.provisioning_ready, false, memory_order_release);
   const struct iterate_kit_platform_provisioning_result configuration_result =
@@ -3193,8 +3271,14 @@ void iterate_kit_voice_loop_step(void) {
                 iterate_kit_platform_write_provisioning(&merged);
             if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
               runtime.view.provisioning_listening = false;
+              runtime.view.provisioning_receiving = false;
+              runtime.view.provisioning_success = true;
               runtime.view.status = "Wi-Fi added — restarting";
-              present();
+              for (int step = 0; step < 30; ++step) {
+                (void)esp_task_wdt_reset();
+                present();
+                DELAY_MS(30);
+              }
               iterate_kit_platform_restart_with_note("acoustic wifi added");
               return;
             }
@@ -3231,8 +3315,14 @@ void iterate_kit_voice_loop_step(void) {
             iterate_kit_platform_write_provisioning(&runtime.pending_configuration);
         if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
           runtime.view.provisioning_listening = false;
+          runtime.view.provisioning_receiving = false;
+          runtime.view.provisioning_success = true;
           runtime.view.status = "setup saved — restarting";
-          present();
+          for (int step = 0; step < 30; ++step) {
+            (void)esp_task_wdt_reset();
+            present();
+            DELAY_MS(30);
+          }
           iterate_kit_platform_restart_with_note("acoustic provisioning complete");
           return;
         }
@@ -4092,7 +4182,12 @@ void iterate_kit_voice_loop_step(void) {
   runtime.view.provisioning_listening =
       runtime.provisioning_mode_explicit ||
       atomic_load_explicit(&runtime.acoustic_receiving, memory_order_acquire);
-  if (runtime.view.provisioning_listening) {
+  runtime.view.provisioning_receiving =
+      atomic_load_explicit(&runtime.acoustic_hearing, memory_order_acquire) ||
+      atomic_load_explicit(&runtime.acoustic_receiving, memory_order_acquire);
+  if (runtime.view.provisioning_receiving) {
+    runtime.view.status = "receiving setup sound";
+  } else if (runtime.view.provisioning_listening) {
     runtime.view.status = "waiting for setup sound";
   }
   atomic_store_explicit(
@@ -4138,6 +4233,8 @@ void iterate_kit_voice_view_lights(
         view->fault || (view->credential_refused && !view->provisioning_listening),
     .ringing = view->ringing,
     .provisioning_listening = view->provisioning_listening,
+    .provisioning_receiving = view->provisioning_receiving,
+    .provisioning_success = view->provisioning_success,
     .microphone_listening = view->listening,
     .microphone_peak = view->microphone_peak,
     .speaker_peak = view->speaker_peak,
