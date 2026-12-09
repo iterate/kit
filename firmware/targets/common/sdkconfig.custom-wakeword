@@ -1,0 +1,11 @@
+# Enable iterate Kit's custom 64ch INT8 multi-wake-word engine
+# ("iterate", "ok_iterate", "jeeves", "ok_jeeves") + IKWW1 flash/OTA bundles
+# on Satellite1 / HAVPE.
+# Usage:
+#   ITERATE_KIT_CUSTOM_WAKE_WORD=1 idf.py -C firmware/targets/satellite1 build
+# CONFIG_ITERATE_KIT_WAKE_WORD_ENGINE_WAKENET is not set
+CONFIG_ITERATE_KIT_WAKE_WORD_ENGINE_CUSTOM_TCN=y
+CONFIG_ITERATE_KIT_WW_ITERATE=y
+CONFIG_ITERATE_KIT_WW_OK_ITERATE=y
+CONFIG_ITERATE_KIT_WW_JEEVES=y
+CONFIG_ITERATE_KIT_WW_OK_JEEVES=y
