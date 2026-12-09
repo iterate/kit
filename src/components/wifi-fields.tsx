@@ -2,7 +2,7 @@ import type { ComponentProps } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { EyeIcon, EyeOffIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { Button } from "#/components/ui/button.tsx";
-import { Field, FieldContent, FieldLabel } from "#/components/ui/field.tsx";
+import { Field, FieldContent, FieldDescription, FieldLabel } from "#/components/ui/field.tsx";
 import { Input } from "#/components/ui/input.tsx";
 import {
   InputGroup,
