@@ -133,6 +133,11 @@ export function chunkProvisioningPayload(
     frame[2] = ((seq & 0x0f) << 4) | (totalChunks & 0x0f);
     frame[3] = slice.length;
     frame.set(slice, AUDIO_PROVISIONING_HEADER_BYTES);
+    /* Whiten unused trailing bytes so DSP noise suppressors (e.g. XMOS NS)
+     * never see a sustained monotone [0,0,0,0,0,0] run and duck the chirp. */
+    for (let pad = AUDIO_PROVISIONING_HEADER_BYTES + slice.length; pad < frame.length; pad += 1) {
+      frame[pad] = (pad * 73 + 0x5a) & 0xff;
+    }
 
     const crcInput = new Uint8Array(4 + slice.length);
     crcInput[0] = frame[0];
