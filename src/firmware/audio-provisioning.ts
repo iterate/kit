@@ -203,30 +203,30 @@ function loadGgwave(): Promise<GgwaveModule> {
 
 /**
  * Play one or more 64-byte acoustic provisioning frames over the device speaker
- * using Web Audio API + `ggwave.js` (`AUDIBLE_FAST` @ 24 kHz, fixed 64 B).
+ * using Web Audio API + `ggwave.js` (`AUDIBLE_FAST` @ 48 kHz, fixed 64 B).
  */
 export async function playAcousticFrames(
   frames: Uint8Array[],
   options?: { onChunk?: (index: number, total: number) => void; signal?: AbortSignal },
 ): Promise<void> {
   const ggwave = await loadGgwave();
-  const sampleRate = 24000;
+  const sampleRate = 48000;
   const AudioCtx =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   const audioCtx = new AudioCtx({ sampleRate });
   if (audioCtx.state === "suspended") await audioCtx.resume();
 
+  /* Keep ggwave's default 48 kHz internal sample rate so tone bins match acoustic_rx.c! */
   const params = ggwave.getDefaultParameters();
-  params.sampleRateInp = sampleRate;
-  params.sampleRateOut = sampleRate;
-  params.sampleRate = sampleRate;
   params.payloadLength = AUDIO_PROVISIONING_FRAME_BYTES;
-  params.sampleFormatInp = ggwave.SampleFormat.GGWAVE_SAMPLE_FORMAT_F32;
+  params.sampleRateOut = sampleRate;
   params.sampleFormatOut = ggwave.SampleFormat.GGWAVE_SAMPLE_FORMAT_F32;
   const instance = ggwave.init(params);
 
   try {
+    /* 250 ms lead-in silence so phone/laptop speaker amp settles before first tone. */
+    await new Promise((r) => setTimeout(r, 250));
     for (let i = 0; i < frames.length; i += 1) {
       if (options?.signal?.aborted) break;
       options?.onChunk?.(i + 1, frames.length);
@@ -247,7 +247,7 @@ export async function playAcousticFrames(
         src.start();
       });
       if (i + 1 < frames.length) {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 400));
       }
     }
   } finally {
