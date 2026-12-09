@@ -2837,7 +2837,8 @@ static void status_voice_init(void) {
       (enum iterate_kit_status_voice)runtime.configuration.status_voice;
   /* Offline IMA ADPCM prompts play through audio_player -> on_speaker_pcm directly. */
   runtime.status_voice.enabled = (voice != ITERATE_KIT_STATUS_VOICE_OFF);
-  const bool narrate = iterate_kit_platform_reset_by_person();
+  /* Narrate boot on power-on, button/USB reset, or software restart (stay quiet only on crash/WDT). */
+  const bool narrate = true;
   iterate_kit_announcer_init(&runtime.status_voice.announcer, narrate, now_ms(NULL));
   ESP_LOGI(
       tag, "status prompts: %s (reset: %s)",
@@ -2956,6 +2957,7 @@ static void status_voice_say(enum iterate_kit_announcement phrase, uint64_t now)
   }
   const struct iterate_kit_offline_prompt clip = iterate_kit_offline_prompts[phrase];
   if (clip.adpcm == NULL || clip.adpcm_bytes == 0U) return;
+  board_phase(ITERATE_KIT_VOICE_PHASE_FEEDING);
   const enum iterate_kit_audio_arbitration arb = iterate_kit_audio_player_play_flash_adpcm(
       &runtime.audio_player,
       &voice_audio_sink,
@@ -2964,6 +2966,7 @@ static void status_voice_say(enum iterate_kit_announcement phrase, uint64_t now)
       clip.adpcm_bytes);
   if (arb == ITERATE_KIT_AUDIO_ARBITRATION_ADMITTED ||
       arb == ITERATE_KIT_AUDIO_ARBITRATION_PREEMPTED) {
+    flush_speaker_partial();
     atomic_store_explicit(
         &runtime.speaker_answer_done_generation,
         atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
@@ -3520,7 +3523,6 @@ void iterate_kit_voice_loop_step(void) {
      * live, readiness also requires that stream.
      */
     {
-      static bool published_link_ready = true;
       const bool api_ready =
           transport.state == ITERATE_KIT_ITX_READY &&
           runtime.connection.state == ITERATE_KIT_ITX_CONNECTION_READY;
@@ -3543,10 +3545,7 @@ void iterate_kit_voice_loop_step(void) {
             wifi_metrics.wifi_status == ITERATE_KIT_WIFI_JOINED || api_ready;
         runtime.view.credential_refused = wifi_metrics.credential_refused;
       }
-      if (ready != published_link_ready) {
-        published_link_ready = ready;
-        runtime.view.link_ready = ready;
-      }
+      runtime.view.link_ready = ready;
     }
     /*
      * INTENT IS THE LOOP'S, and this is the only place a control changes it.
