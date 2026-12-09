@@ -2,5 +2,5 @@ dependencies:
   capnweb:
     git: https://github.com/iterate/capnweb.git
     path: c
-    version: d4b480894986609173b3e2936adac49d68568a2e
+    version: c5908a5640b13d6c992fe3f391ce9708696c053f
   idf: ">=6.1"
