@@ -8,7 +8,7 @@ dependencies:
       git: https://github.com/iterate/capnweb.git
       path: c
       type: git
-    version: a9e3703f62eb09d21d8b3af3abf666180f4609a7
+    version: d4b480894986609173b3e2936adac49d68568a2e
   espressif/esp_audio_codec:
     component_hash: 97643cfbc71e68b2bbf6aeaf91d1a5e385ece2accf94660710584c985dd3e1fc
     dependencies:

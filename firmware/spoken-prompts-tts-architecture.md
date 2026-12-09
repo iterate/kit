@@ -13,42 +13,44 @@ Replaces the deleted `tinyvoice` phoneme synthesizer with real spoken feedback a
 
 ### Measured OTA Flash Headroom (current `webrtc-calls` builds)
 
-| Board | Partition table | OTA slot | Current `.bin` | Free headroom |
-|---|---|---:|---:|---:|
-| **M5StickS3** (tightest) | `partitions-8mb.csv` | 2,048 KiB (`0x200000`) | 1,703 KiB (1,743,872 B) | **345 KiB** |
-| HA Voice PE | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,753 KiB (1,795,520 B) | 3,367 KiB |
-| Satellite1 | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,920 KiB (1,965,616 B) | 3,200 KiB |
-| StackChan | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,814 KiB (1,857,616 B) | 3,306 KiB |
-| Waveshare AMOLED / RLCD / ZECTRIX | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,438–1,534 KiB | >3,580 KiB |
+| Board                             | Partition table       |               OTA slot |          Current `.bin` | Free headroom |
+| --------------------------------- | --------------------- | ---------------------: | ----------------------: | ------------: |
+| **M5StickS3** (tightest)          | `partitions-8mb.csv`  | 2,048 KiB (`0x200000`) | 1,703 KiB (1,743,872 B) |   **345 KiB** |
+| HA Voice PE                       | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,753 KiB (1,795,520 B) |     3,367 KiB |
+| Satellite1                        | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,920 KiB (1,965,616 B) |     3,200 KiB |
+| StackChan                         | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) | 1,814 KiB (1,857,616 B) |     3,306 KiB |
+| Waveshare AMOLED / RLCD / ZECTRIX | `partitions-16mb.csv` | 5,120 KiB (`0x500000`) |         1,438–1,534 KiB |    >3,580 KiB |
 
 ### Codec Comparison for Offline Prompts (~13–15 s across 9–10 phrases at 16 kHz mono)
 
-| Codec | Bitrate | 15 s Flash | RAM State | Code Size | Fits M5StickS3? |
-|---|---:|---:|---:|---:|---|
-| Raw PCM16 (16 kHz) | 256 kbps (32 KB/s) | 480 KiB | 0 B | 0 B | **No** (exceeds 345 KiB free) |
-| **IMA ADPCM (16 kHz, 4-bit)** | **64 kbps (8 KB/s)** | **~104–120 KiB** | **4 B** | **<1.5 KiB** | **Yes (~225 KiB spare)** |
-| Opus (16 kbps via `libopus`) | 16 kbps (2 KB/s) | ~30 KiB | ~20 KiB | Already linked (`esp_peer`) | Yes, but pulls `libopus` into offline path |
+| Codec                         |              Bitrate |       15 s Flash | RAM State |                   Code Size | Fits M5StickS3?                            |
+| ----------------------------- | -------------------: | ---------------: | --------: | --------------------------: | ------------------------------------------ |
+| Raw PCM16 (16 kHz)            |   256 kbps (32 KB/s) |          480 KiB |       0 B |                         0 B | **No** (exceeds 345 KiB free)              |
+| **IMA ADPCM (16 kHz, 4-bit)** | **64 kbps (8 KB/s)** | **~104–120 KiB** |   **4 B** |                **<1.5 KiB** | **Yes (~225 KiB spare)**                   |
+| Opus (16 kbps via `libopus`)  |     16 kbps (2 KB/s) |          ~30 KiB |   ~20 KiB | Already linked (`esp_peer`) | Yes, but pulls `libopus` into offline path |
 
 **Choice for Layer 1 (offline prompts): 16 kHz mono 4-bit IMA ADPCM.**
+
 - Self-contained C99 in `components/core/src/ima_adpcm.c` (zero heap, zero external dependencies, passes `verify_core_boundary.cmake`, host-testable under ASan/UBSan).
 - Decodes in 20 ms chunks (160 ADPCM bytes -> 320 PCM16 samples = 640 bytes) in <0.5% ESP32-S3 CPU.
 - Leaves >220 KiB of OTA headroom even on M5StickS3.
 
 ### Runtime RAM Budget
 
-| Component | Internal SRAM | PSRAM | Notes |
-|---|---:|---:|---|
-| `iterate_kit_ima_adpcm_state` | 4 B | 0 B | Inside `iterate_kit_audio_player` |
-| `iterate_kit_audio_player` | ~64 B | 0 B | Arbitrator + WAV parser + ADPCM state |
-| `speaker.playPcm` decode scratch | 9.5 KiB | 0 B | 5,464 B base64 + 4,096 B decoded (matches `screen.c` 4 KiB chunk budget) |
-| HTTPS audio streamer task (when active) | 8 KiB stack + 4 KiB read buf | 0 B | Reuses `esp_http_client` + `esp_crt_bundle_attach` on Core 0 (priority 4); freed when idle |
-| Shared speaker playout ring (`voice_playout`) | 0 B | 320 KiB | **Already allocated** (`ITERATE_KIT_VOICE_SPEAKER_BUFFER_BYTES`, 10 s jitter buffer) |
+| Component                                     |                Internal SRAM |   PSRAM | Notes                                                                                      |
+| --------------------------------------------- | ---------------------------: | ------: | ------------------------------------------------------------------------------------------ |
+| `iterate_kit_ima_adpcm_state`                 |                          4 B |     0 B | Inside `iterate_kit_audio_player`                                                          |
+| `iterate_kit_audio_player`                    |                        ~64 B |     0 B | Arbitrator + WAV parser + ADPCM state                                                      |
+| `speaker.playPcm` decode scratch              |                      9.5 KiB |     0 B | 5,464 B base64 + 4,096 B decoded (matches `screen.c` 4 KiB chunk budget)                   |
+| HTTPS audio streamer task (when active)       | 8 KiB stack + 4 KiB read buf |     0 B | Reuses `esp_http_client` + `esp_crt_bundle_attach` on Core 0 (priority 4); freed when idle |
+| Shared speaker playout ring (`voice_playout`) |                          0 B | 320 KiB | **Already allocated** (`ITERATE_KIT_VOICE_SPEAKER_BUFFER_BYTES`, 10 s jitter buffer)       |
 
 ---
 
 ## 2. Three-Layer Design
 
 ### Layer 1: Offline On-Device Spoken Prompts
+
 - Policy stays in `components/core/src/announcer.c` (unchanged: boot narration with 1 s settle / 3 min cap, wake-word "Hello!", offline press reason, "Call ended.").
 - Clips are recorded once with ElevenLabs or Gemini TTS via `firmware/tools/generate-prompts.py`:
   ```sh
@@ -61,6 +63,7 @@ Replaces the deleted `tinyvoice` phoneme synthesizer with real spoken feedback a
 - In `voice_loop.c`'s `status_voice_say(phrase, now)`, the clip is streamed from flash `.rodata` through `iterate_kit_audio_player_play_flash_adpcm(...)` directly into `on_speaker_pcm` (or decoded into PSRAM for `board->play_clip`).
 
 ### Layer 2: Online Streamed Audio Assets over HTTPS
+
 - `iterate_kit_audio_url_allowed(url, mind_host)` enforces:
   - `https://` only (rejects `http://`, userinfo `@`, whitespace/control chars).
   - Host must be `iterate.com`, `*.iterate.com` (e.g. `k.iterate.com`), or the board's configured `mind_host` (e.g. `iterate.templestein.family`).
@@ -75,6 +78,7 @@ Replaces the deleted `tinyvoice` phoneme synthesizer with real spoken feedback a
     - `adpcm`: raw 4-bit IMA ADPCM (64 kbps — 4x lower Wi-Fi bandwidth than PCM16).
 
 ### Layer 3: Mind On-Demand TTS Announcements
+
 The ESP32 holds **no TTS API keys**. The mind already holds OpenAI / ElevenLabs / Gemini keys and exposes a helper such as `device.speaker.say(text, { voice?, priority? })`:
 
 ```
@@ -106,13 +110,13 @@ For ultra-short clips (<512 ms ADPCM / <128 ms PCM16, e.g., a custom chime or si
 
 All methods live on the existing `speaker` capability module:
 
-| Method | Arguments | Reply | Notes |
-|---|---|---|---|
-| `speaker.setVolume` | `{ percent: 0..100 }` | `{ percent, ceiling }` | Existing |
-| `speaker.volume` | `()` | `{ percent, ceiling }` | Existing |
-| `speaker.playUrl` | `{ url, format?: "wav"\|"pcm16"\|"adpcm", priority?: "announcement"\|"music"\|"prompt" }` | `true` | Validates `https://` + host allowlist |
-| `speaker.playPcm` | `{ data: base64, format?: "pcm16"\|"adpcm", priority?: "announcement"\|"music"\|"prompt" }` | `true` | Up to 4,096 decoded bytes per call |
-| `speaker.stop` | `()` | `true` | Cancels non-call playback & flushes ring |
+| Method              | Arguments                                                                                   | Reply                  | Notes                                    |
+| ------------------- | ------------------------------------------------------------------------------------------- | ---------------------- | ---------------------------------------- |
+| `speaker.setVolume` | `{ percent: 0..100 }`                                                                       | `{ percent, ceiling }` | Existing                                 |
+| `speaker.volume`    | `()`                                                                                        | `{ percent, ceiling }` | Existing                                 |
+| `speaker.playUrl`   | `{ url, format?: "wav"\|"pcm16"\|"adpcm", priority?: "announcement"\|"music"\|"prompt" }`   | `true`                 | Validates `https://` + host allowlist    |
+| `speaker.playPcm`   | `{ data: base64, format?: "pcm16"\|"adpcm", priority?: "announcement"\|"music"\|"prompt" }` | `true`                 | Up to 4,096 decoded bytes per call       |
+| `speaker.stop`      | `()`                                                                                        | `true`                 | Cancels non-call playback & flushes ring |
 
 All new driver callbacks (`play_url`, `play_pcm`, `stop`, `mind_host`) are optional (`NULL` -> `ITERATE_KIT_UNAVAILABLE`), preserving 100% compatibility with existing boards.
 
@@ -122,14 +126,15 @@ All new driver callbacks (`play_url`, `play_pcm`, `stop`, `mind_host`) are optio
 
 `iterate_kit_audio_player` arbitrates four strict priority levels:
 
-| Priority | Value | Owner | Preemption behavior |
-|---|---:|---|---|
-| `CALL` | 3 | Live WebRTC voice call / wake word | Always wins; calls `abandon_speaker_audio()`, suspends `MUSIC`, aborts any `ANNOUNCEMENT` |
-| `PROMPT` | 2 | Offline status prompts / local chimes | Preempts `ANNOUNCEMENT` & `MUSIC`; rejected during active `CALL` |
-| `ANNOUNCEMENT` | 1 | Mind TTS (`speaker.playUrl` / `playPcm`) | Preempts & suspends `MUSIC`; rejected during `CALL` or `PROMPT` |
-| `MUSIC` | 0 | Spotify / background music stream | Runs when speaker is idle; `finish()` / `stop()` of higher-priority audio returns `resume_music = true` |
+| Priority       | Value | Owner                                    | Preemption behavior                                                                                     |
+| -------------- | ----: | ---------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `CALL`         |     3 | Live WebRTC voice call / wake word       | Always wins; calls `abandon_speaker_audio()`, suspends `MUSIC`, aborts any `ANNOUNCEMENT`               |
+| `PROMPT`       |     2 | Offline status prompts / local chimes    | Preempts `ANNOUNCEMENT` & `MUSIC`; rejected during active `CALL`                                        |
+| `ANNOUNCEMENT` |     1 | Mind TTS (`speaker.playUrl` / `playPcm`) | Preempts & suspends `MUSIC`; rejected during `CALL` or `PROMPT`                                         |
+| `MUSIC`        |     0 | Spotify / background music stream        | Runs when speaker is idle; `finish()` / `stop()` of higher-priority audio returns `resume_music = true` |
 
 This fits both Spotify options in `SPOTIFY_STREAMING_BRIEF.md`:
+
 - **Mind/Beelink-assisted `librespot` -> HTTPS/WS stream**: feeds `speaker.playUrl({ url, format: "adpcm"|"pcm16", priority: "music" })` straight into `iterate_kit_audio_player` -> `voice_playout`.
 - **On-device `cspot`**: hooks its PCM output into the same `MUSIC` priority slot and honors the pause/resume signal whenever `ANNOUNCEMENT` or `CALL` preempts it.
 
@@ -138,6 +143,7 @@ This fits both Spotify options in `SPOTIFY_STREAMING_BRIEF.md`:
 ## 5. Wiring into `voice_loop.c` (deferred while `satellite1-calls` edits `voice_loop.c`)
 
 Once `satellite1-calls` lands its `voice_loop.c` changes, wiring takes ~40 lines:
+
 1. Add `struct iterate_kit_audio_player audio_player;` to `runtime`, initialized in `iterate_kit_voice_loop_init`.
 2. Provide `audio_sink = { .flush = abandon_speaker_audio_thunk, .emit_pcm = on_speaker_pcm }`.
 3. On call start / wake word: `iterate_kit_audio_player_begin(&runtime.audio_player, &audio_sink, ITERATE_KIT_AUDIO_PRIORITY_CALL, ITERATE_KIT_AUDIO_FORMAT_PCM16, &call_gen)`.
