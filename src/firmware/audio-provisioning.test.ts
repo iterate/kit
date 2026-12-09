@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   AUDIO_PROVISIONING_FRAME_BYTES,
   AUDIO_PROVISIONING_MAGIC,
+  AUDIO_PROVISIONING_WIFI_ADD_MAGIC,
+  buildWifiAddFrames,
   chunkProvisioningPayload,
   compactMindHost,
   crc16Ccitt,
@@ -45,6 +47,21 @@ describe("audio-provisioning", () => {
     }
 
     expect(new Uint8Array(reassembled)).toEqual(packed);
+  });
+
+  it("builds a single 0xA3 chunk for compact Add-Wi-Fi burst", () => {
+    const frames = buildWifiAddFrames("NewHouse-5G", "sourdough42", 9);
+    expect(frames.length).toBe(1);
+    const f = frames[0]!;
+    expect(f.length).toBe(AUDIO_PROVISIONING_FRAME_BYTES);
+    expect(f[0]).toBe(AUDIO_PROVISIONING_WIFI_ADD_MAGIC);
+    expect(f[1]).toBe(9);
+    expect(f[2]).toBe(0x01); // seq=0, total=1
+    const dataLen = f[3]!;
+    const crcInput = new Uint8Array(4 + dataLen);
+    crcInput.set(f.subarray(0, 4), 0);
+    crcInput.set(f.subarray(6, 6 + dataLen), 4);
+    expect(f[4]! | (f[5]! << 8)).toBe(crc16Ccitt(crcInput));
   });
 
   it("rejects empty SSID", () => {

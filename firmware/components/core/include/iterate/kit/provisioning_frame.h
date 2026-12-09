@@ -29,6 +29,9 @@ extern "C" {
  */
 enum {
   ITERATE_KIT_PROVISIONING_FRAME_MAGIC = 0xA2,
+  /** Compact 1-chunk Add-Wi-Fi command: `u8 ssid_len | ssid | u8 pass_len | pass`. */
+  ITERATE_KIT_PROVISIONING_WIFI_ADD_MAGIC = 0xA3,
+  ITERATE_KIT_PROVISIONING_WIFI_LRU_SLOTS = 5,
   ITERATE_KIT_PROVISIONING_FRAME_BYTES = 64,
   ITERATE_KIT_PROVISIONING_FRAME_HEADER_BYTES = 6,
   ITERATE_KIT_PROVISIONING_FRAME_MAX_DATA =
@@ -45,6 +48,7 @@ enum iterate_kit_provisioning_frame_status {
 };
 
 struct iterate_kit_provisioning_assembler {
+  uint8_t magic;
   uint8_t session;
   uint8_t total;
   uint8_t mask;
@@ -68,7 +72,7 @@ enum iterate_kit_provisioning_frame_status iterate_kit_provisioning_assembler_fe
     const uint8_t frame[ITERATE_KIT_PROVISIONING_FRAME_BYTES],
     struct iterate_kit_configuration *configuration);
 
-/** Encodes one 64-byte framed chunk (useful for host tests and tools). */
+/** Encodes one 64-byte full-setup (0xA2) framed chunk. */
 bool iterate_kit_provisioning_frame_build(
     uint8_t session,
     uint8_t seq,
@@ -76,6 +80,27 @@ bool iterate_kit_provisioning_frame_build(
     const uint8_t *data,
     size_t data_len,
     uint8_t out_frame[ITERATE_KIT_PROVISIONING_FRAME_BYTES]);
+
+/** Encodes one 64-byte Add-Wi-Fi (0xA3) framed chunk. */
+bool iterate_kit_provisioning_wifi_add_frame_build(
+    uint8_t session,
+    uint8_t seq,
+    uint8_t total,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t out_frame[ITERATE_KIT_PROVISIONING_FRAME_BYTES]);
+
+/**
+ * Inserts `(ssid, password)` at Wi-Fi slot 0 (most recently used), deduplicates
+ * any prior occurrence of `ssid`, shifts remaining entries down, and ages out
+ * the least-recently-used slot beyond `max_slots` (clamped to 1..MAX_NETWORKS).
+ * Preserves Mind OAuth credentials and all other fields untouched.
+ */
+bool iterate_kit_configuration_add_wifi_lru(
+    struct iterate_kit_configuration *configuration,
+    const char *ssid,
+    const char *password,
+    uint8_t max_slots);
 
 #ifdef __cplusplus
 }

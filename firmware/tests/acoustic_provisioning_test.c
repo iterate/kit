@@ -235,10 +235,65 @@ static void test_acoustic_rx_16khz_with_rs_errors(void) {
          ITERATE_KIT_CONFIGURATION_OK);
 }
 
+static void test_wifi_add_1chunk_and_lru_aging(void) {
+  uint8_t payload[64];
+  size_t plen = 0U;
+  plen = pack_str(payload, plen, "NewHouse-5G");
+  plen = pack_str(payload, plen, "sourdough42");
+
+  uint8_t frame[64];
+  assert(iterate_kit_provisioning_wifi_add_frame_build(9U, 0U, 1U, payload, plen, frame));
+
+  struct iterate_kit_provisioning_assembler assembler;
+  struct iterate_kit_configuration delta;
+  iterate_kit_provisioning_assembler_reset(&assembler);
+  assert(iterate_kit_provisioning_assembler_feed(&assembler, frame, &delta) ==
+         ITERATE_KIT_PROVISIONING_FRAME_COMPLETE);
+  assert(strcmp(delta.wifi_ssid, "NewHouse-5G") == 0);
+  assert(strcmp(delta.wifi_password, "sourdough42") == 0);
+  assert(delta.os_base_url[0] == '\0');
+
+  /* Start with 5 existing Wi-Fi slots + Mind OAuth credentials. */
+  struct iterate_kit_configuration cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  snprintf(cfg.os_base_url, sizeof(cfg.os_base_url), "https://iterate.iterate.com");
+  snprintf(cfg.oauth_client_id, sizeof(cfg.oauth_client_id), "https://k.iterate.com/oauth/client.json");
+  snprintf(cfg.oauth_refresh_token, sizeof(cfg.oauth_refresh_token), "u:g:secret");
+  cfg.platform = ITERATE_KIT_CONFIGURATION_PLATFORM_MIND;
+  cfg.status_voice = ITERATE_KIT_STATUS_VOICE_SPOKEN;
+  const char *initial[5] = {"Home", "Office", "Parents", "Cabin", "Hotel"};
+  for (uint8_t i = 0U; i < 5U; ++i) {
+    snprintf(cfg.wifi_networks[i].ssid, sizeof(cfg.wifi_networks[i].ssid), "%s", initial[i]);
+    snprintf(cfg.wifi_networks[i].password, sizeof(cfg.wifi_networks[i].password), "pw%u", (unsigned)i);
+  }
+  cfg.wifi_network_count = 5U;
+  snprintf(cfg.wifi_ssid, sizeof(cfg.wifi_ssid), "Home");
+  snprintf(cfg.wifi_password, sizeof(cfg.wifi_password), "pw0");
+
+  /* Adding a 6th network prepends at slot 0 and ages out LRU slot 4 ("Hotel"). */
+  assert(iterate_kit_configuration_add_wifi_lru(&cfg, delta.wifi_ssid, delta.wifi_password, 5U));
+  assert(cfg.wifi_network_count == 5U);
+  assert(strcmp(cfg.wifi_ssid, "NewHouse-5G") == 0);
+  assert(strcmp(cfg.wifi_networks[0].ssid, "NewHouse-5G") == 0);
+  assert(strcmp(cfg.wifi_networks[1].ssid, "Home") == 0);
+  assert(strcmp(cfg.wifi_networks[4].ssid, "Cabin") == 0);
+  /* Mind OAuth credentials untouched! */
+  assert(strcmp(cfg.os_base_url, "https://iterate.iterate.com") == 0);
+  assert(strcmp(cfg.oauth_refresh_token, "u:g:secret") == 0);
+
+  /* Re-adding an existing SSID ("Parents") promotes it to slot 0 without duplicating. */
+  assert(iterate_kit_configuration_add_wifi_lru(&cfg, "Parents", "newpw", 5U));
+  assert(cfg.wifi_network_count == 5U);
+  assert(strcmp(cfg.wifi_networks[0].ssid, "Parents") == 0);
+  assert(strcmp(cfg.wifi_networks[0].password, "newpw") == 0);
+  assert(strcmp(cfg.wifi_networks[1].ssid, "NewHouse-5G") == 0);
+}
+
 int main(void) {
   test_configuration_encode_roundtrip();
   test_provisioning_frame_multichunk();
   test_acoustic_rx_16khz_with_rs_errors();
+  test_wifi_add_1chunk_and_lru_aging();
   printf("acoustic_provisioning_test: OK (sizeof(acoustic_rx)=%zu B)\n",
          sizeof(struct iterate_kit_acoustic_rx));
   return 0;

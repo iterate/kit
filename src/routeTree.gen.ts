@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from "./routes/__root.tsx";
 import { Route as IndexRouteImport } from "./routes/index.tsx";
 import { Route as AuthRouteImport } from "./routes/_auth.tsx";
+import { Route as SoundRouteImport } from "./routes/sound.tsx";
 import { Route as AuthDevicesDeviceIdRouteImport } from "./routes/_auth/devices.$deviceId.tsx";
 import { Route as DevicesDeviceIdMindRouteImport } from "./routes/devices.$deviceId.mind.tsx";
 
@@ -21,6 +22,11 @@ const IndexRoute = IndexRouteImport.update({
 } as any);
 const AuthRoute = AuthRouteImport.update({
   id: "/_auth",
+  getParentRoute: () => rootRouteImport,
+} as any);
+const SoundRoute = SoundRouteImport.update({
+  id: "/sound",
+  path: "/sound",
   getParentRoute: () => rootRouteImport,
 } as any);
 const AuthDevicesDeviceIdRoute = AuthDevicesDeviceIdRouteImport.update({
@@ -36,11 +42,13 @@ const DevicesDeviceIdMindRoute = DevicesDeviceIdMindRouteImport.update({
 
 export interface FileRoutesByFullPath {
   "/": typeof IndexRoute;
+  "/sound": typeof SoundRoute;
   "/devices/$deviceId": typeof AuthDevicesDeviceIdRoute;
   "/devices/$deviceId/mind": typeof DevicesDeviceIdMindRoute;
 }
 export interface FileRoutesByTo {
   "/": typeof IndexRoute;
+  "/sound": typeof SoundRoute;
   "/devices/$deviceId": typeof AuthDevicesDeviceIdRoute;
   "/devices/$deviceId/mind": typeof DevicesDeviceIdMindRoute;
 }
@@ -48,18 +56,20 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport;
   "/": typeof IndexRoute;
   "/_auth": typeof AuthRouteWithChildren;
+  "/sound": typeof SoundRoute;
   "/_auth/devices/$deviceId": typeof AuthDevicesDeviceIdRoute;
   "/devices/$deviceId/mind": typeof DevicesDeviceIdMindRoute;
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath;
-  fullPaths: "/" | "/devices/$deviceId" | "/devices/$deviceId/mind";
+  fullPaths: "/" | "/sound" | "/devices/$deviceId" | "/devices/$deviceId/mind";
   fileRoutesByTo: FileRoutesByTo;
-  to: "/" | "/devices/$deviceId" | "/devices/$deviceId/mind";
+  to: "/" | "/sound" | "/devices/$deviceId" | "/devices/$deviceId/mind";
   id:
     | "__root__"
     | "/"
     | "/_auth"
+    | "/sound"
     | "/_auth/devices/$deviceId"
     | "/devices/$deviceId/mind";
   fileRoutesById: FileRoutesById;
@@ -67,6 +77,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute;
   AuthRoute: typeof AuthRouteWithChildren;
+  SoundRoute: typeof SoundRoute;
   DevicesDeviceIdMindRoute: typeof DevicesDeviceIdMindRoute;
 }
 
@@ -84,6 +95,13 @@ declare module "@tanstack/react-router" {
       path: "";
       fullPath: "/";
       preLoaderRoute: typeof AuthRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
+    "/sound": {
+      id: "/sound";
+      path: "/sound";
+      fullPath: "/sound";
+      preLoaderRoute: typeof SoundRouteImport;
       parentRoute: typeof rootRouteImport;
     };
     "/_auth/devices/$deviceId": {
@@ -116,6 +134,7 @@ const AuthRouteWithChildren = AuthRoute._addFileChildren(AuthRouteChildren);
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AuthRoute: AuthRouteWithChildren,
+  SoundRoute: SoundRoute,
   DevicesDeviceIdMindRoute: DevicesDeviceIdMindRoute,
 };
 export const routeTree = rootRouteImport

@@ -3168,27 +3168,82 @@ void iterate_kit_voice_loop_step(void) {
     (void)esp_task_wdt_reset();
     if (atomic_exchange_explicit(
             &runtime.provisioning_ready, false, memory_order_acq_rel)) {
-      ESP_LOGI(
-          tag,
-          "[PROV] STATE=PROVISIONED ssid=%s url=%s",
-          runtime.pending_configuration.wifi_ssid,
-          runtime.pending_configuration.os_base_url);
-      const struct iterate_kit_platform_provisioning_result wr =
-          iterate_kit_platform_write_provisioning(&runtime.pending_configuration);
-      if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
-        runtime.view.provisioning_listening = false;
-        runtime.view.status = "setup saved — restarting";
-        present();
-        iterate_kit_platform_restart_with_note("acoustic provisioning complete");
-        return;
+      const bool wifi_only = runtime.pending_configuration.os_base_url[0] == '\0';
+      if (wifi_only) {
+        if (runtime.unprovisioned_mode) {
+          ESP_LOGW(
+              tag,
+              "[PROV] ignoring Wi-Fi-only burst on unprovisioned device (needs full Mind login)");
+          iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+        } else {
+          struct iterate_kit_configuration merged = runtime.configuration;
+          if (iterate_kit_configuration_add_wifi_lru(
+                  &merged,
+                  runtime.pending_configuration.wifi_ssid,
+                  runtime.pending_configuration.wifi_password,
+                  ITERATE_KIT_PROVISIONING_WIFI_LRU_SLOTS)) {
+            ESP_LOGI(
+                tag,
+                "[PROV] STATE=WIFI_ADDED ssid=%s slots=%u",
+                merged.wifi_ssid,
+                (unsigned)merged.wifi_network_count);
+            const struct iterate_kit_platform_provisioning_result wr =
+                iterate_kit_platform_write_provisioning(&merged);
+            if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
+              runtime.view.provisioning_listening = false;
+              runtime.view.status = "Wi-Fi added — restarting";
+              present();
+              iterate_kit_platform_restart_with_note("acoustic wifi added");
+              return;
+            }
+            ESP_LOGE(
+                tag,
+                "[PROV] Wi-Fi flash write failed: %s",
+                iterate_kit_platform_provisioning_status_name(wr.status));
+          }
+          iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+        }
+      } else {
+        if (!runtime.unprovisioned_mode) {
+          for (uint8_t i = 0U; i < runtime.configuration.wifi_network_count &&
+                               runtime.pending_configuration.wifi_network_count <
+                                   ITERATE_KIT_PROVISIONING_WIFI_LRU_SLOTS;
+               ++i) {
+            if (runtime.configuration.wifi_networks[i].ssid[0] != '\0' &&
+                strcmp(runtime.configuration.wifi_networks[i].ssid,
+                       runtime.pending_configuration.wifi_ssid) != 0) {
+              runtime.pending_configuration
+                  .wifi_networks[runtime.pending_configuration.wifi_network_count++] =
+                  runtime.configuration.wifi_networks[i];
+            }
+          }
+        }
+        ESP_LOGI(
+            tag,
+            "[PROV] STATE=PROVISIONED ssid=%s url=%s",
+            runtime.pending_configuration.wifi_ssid,
+            runtime.pending_configuration.os_base_url);
+        const struct iterate_kit_platform_provisioning_result wr =
+            iterate_kit_platform_write_provisioning(&runtime.pending_configuration);
+        if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
+          runtime.view.provisioning_listening = false;
+          runtime.view.status = "setup saved — restarting";
+          present();
+          iterate_kit_platform_restart_with_note("acoustic provisioning complete");
+          return;
+        }
+        ESP_LOGE(
+            tag,
+            "[PROV] flash write failed: %s",
+            iterate_kit_platform_provisioning_status_name(wr.status));
+        iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+        atomic_store_explicit(
+            &runtime.acoustic_receiving, false, memory_order_release);
       }
-      ESP_LOGE(
-          tag,
-          "[PROV] flash write failed: %s",
-          iterate_kit_platform_provisioning_status_name(wr.status));
-      iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
-      atomic_store_explicit(
-          &runtime.acoustic_receiving, false, memory_order_release);
     }
     if (runtime.unprovisioned_mode) {
       runtime.view.provisioning_listening = true;

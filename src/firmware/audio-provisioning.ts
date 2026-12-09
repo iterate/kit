@@ -7,6 +7,8 @@
  */
 
 export const AUDIO_PROVISIONING_MAGIC = 0xa2;
+/** Compact 1-chunk Add-Wi-Fi command: `u8 ssid_len | ssid | u8 pass_len | pass`. */
+export const AUDIO_PROVISIONING_WIFI_ADD_MAGIC = 0xa3;
 export const AUDIO_PROVISIONING_FRAME_BYTES = 64;
 export const AUDIO_PROVISIONING_HEADER_BYTES = 6;
 export const AUDIO_PROVISIONING_MAX_CHUNK_DATA =
@@ -79,13 +81,32 @@ export function packCompactProvisioningConfig(payload: AudioProvisioningPayload)
   return out;
 }
 
+/** Pack a compact Wi-Fi-only payload (no OAuth) for the 1-burst `0xA3` Add-Wi-Fi command. */
+export function packWifiAddPayload(wifiSsid: string, wifiPassword: string): Uint8Array {
+  if (!wifiSsid.trim()) {
+    throw new RangeError("wifiSsid is required for acoustic Wi-Fi add");
+  }
+  const parts: Uint8Array[] = [];
+  appendLengthPrefixed(parts, wifiSsid, 32, "wifiSsid");
+  appendLengthPrefixed(parts, wifiPassword, 64, "wifiPassword");
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const part of parts) {
+    out.set(part, off);
+    off += part.length;
+  }
+  return out;
+}
+
 /**
- * Split a packed payload into fixed 64-byte `0xA2` frames with CRC16-CCITT, ready
+ * Split a packed payload into fixed 64-byte framed chunks with CRC16-CCITT, ready
  * to be encoded one-by-one into audible FSK chirps via `ggwave.js`.
  */
 export function chunkProvisioningPayload(
   packed: Uint8Array,
   sessionId: number = Math.floor(Math.random() * 255) + 1,
+  magic: number = AUDIO_PROVISIONING_MAGIC,
 ): Uint8Array[] {
   if (packed.length === 0) {
     throw new RangeError("packed provisioning payload cannot be empty");
@@ -102,9 +123,12 @@ export function chunkProvisioningPayload(
   const frames: Uint8Array[] = [];
   for (let seq = 0; seq < totalChunks; seq += 1) {
     const start = seq * AUDIO_PROVISIONING_MAX_CHUNK_DATA;
-    const slice = packed.subarray(start, Math.min(packed.length, start + AUDIO_PROVISIONING_MAX_CHUNK_DATA));
+    const slice = packed.subarray(
+      start,
+      Math.min(packed.length, start + AUDIO_PROVISIONING_MAX_CHUNK_DATA),
+    );
     const frame = new Uint8Array(AUDIO_PROVISIONING_FRAME_BYTES);
-    frame[0] = AUDIO_PROVISIONING_MAGIC;
+    frame[0] = magic & 0xff;
     frame[1] = sess;
     frame[2] = ((seq & 0x0f) << 4) | (totalChunks & 0x0f);
     frame[3] = slice.length;
@@ -122,4 +146,112 @@ export function chunkProvisioningPayload(
     frames.push(frame);
   }
   return frames;
+}
+
+/** Build 1-burst (or 2-burst for >56 B passwords) `0xA3` Add-Wi-Fi frames. */
+export function buildWifiAddFrames(
+  wifiSsid: string,
+  wifiPassword: string,
+  sessionId?: number,
+): Uint8Array[] {
+  const packed = packWifiAddPayload(wifiSsid, wifiPassword);
+  return chunkProvisioningPayload(packed, sessionId, AUDIO_PROVISIONING_WIFI_ADD_MAGIC);
+}
+
+interface GgwaveModule {
+  getDefaultParameters(): {
+    sampleRateInp: number;
+    sampleRateOut: number;
+    sampleRate: number;
+    payloadLength: number;
+    sampleFormatInp: number;
+    sampleFormatOut: number;
+  };
+  SampleFormat: { GGWAVE_SAMPLE_FORMAT_F32: number };
+  ProtocolId: { GGWAVE_PROTOCOL_AUDIBLE_FAST: number };
+  init(params: unknown): number;
+  free(instance: number): void;
+  encode(instance: number, payload: Uint8Array, protocolId: number, volume: number): Int8Array;
+}
+
+let ggwavePromise: Promise<GgwaveModule> | null = null;
+
+function loadGgwave(): Promise<GgwaveModule> {
+  if (ggwavePromise) return ggwavePromise;
+  ggwavePromise = new Promise<GgwaveModule>((resolve, reject) => {
+    const win = window as unknown as { ggwave_factory?: () => Promise<GgwaveModule> };
+    const start = () => {
+      if (typeof win.ggwave_factory !== "function") {
+        reject(new Error("ggwave encoder failed to load"));
+        return;
+      }
+      win.ggwave_factory().then(resolve, reject);
+    };
+    if (typeof win.ggwave_factory === "function") {
+      start();
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = "/vendor/ggwave.js";
+    script.async = true;
+    script.onload = start;
+    script.onerror = () => reject(new Error("Could not load /vendor/ggwave.js"));
+    document.head.appendChild(script);
+  });
+  return ggwavePromise;
+}
+
+/**
+ * Play one or more 64-byte acoustic provisioning frames over the device speaker
+ * using Web Audio API + `ggwave.js` (`AUDIBLE_FAST` @ 24 kHz, fixed 64 B).
+ */
+export async function playAcousticFrames(
+  frames: Uint8Array[],
+  options?: { onChunk?: (index: number, total: number) => void; signal?: AbortSignal },
+): Promise<void> {
+  const ggwave = await loadGgwave();
+  const sampleRate = 24000;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const audioCtx = new AudioCtx({ sampleRate });
+  if (audioCtx.state === "suspended") await audioCtx.resume();
+
+  const params = ggwave.getDefaultParameters();
+  params.sampleRateInp = sampleRate;
+  params.sampleRateOut = sampleRate;
+  params.sampleRate = sampleRate;
+  params.payloadLength = AUDIO_PROVISIONING_FRAME_BYTES;
+  params.sampleFormatInp = ggwave.SampleFormat.GGWAVE_SAMPLE_FORMAT_F32;
+  params.sampleFormatOut = ggwave.SampleFormat.GGWAVE_SAMPLE_FORMAT_F32;
+  const instance = ggwave.init(params);
+
+  try {
+    for (let i = 0; i < frames.length; i += 1) {
+      if (options?.signal?.aborted) break;
+      options?.onChunk?.(i + 1, frames.length);
+      const raw = ggwave.encode(
+        instance,
+        frames[i]!,
+        ggwave.ProtocolId.GGWAVE_PROTOCOL_AUDIBLE_FAST,
+        80,
+      );
+      const f32 = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
+      const buf = audioCtx.createBuffer(1, f32.length, sampleRate);
+      buf.getChannelData(0).set(f32);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      await new Promise<void>((resolve) => {
+        src.onended = () => resolve();
+        src.start();
+      });
+      if (i + 1 < frames.length) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  } finally {
+    ggwave.free(instance);
+    await audioCtx.close().catch(() => {});
+  }
 }

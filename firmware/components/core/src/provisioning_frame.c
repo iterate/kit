@@ -72,6 +72,72 @@ static bool unpack_compact_mind_config(
   return true;
 }
 
+static bool unpack_compact_wifi_add(
+    const uint8_t *buf, size_t total, struct iterate_kit_configuration *out) {
+  size_t offset = 0U;
+  memset(out, 0, sizeof(*out));
+  if (!read_len_string(buf, total, &offset, out->wifi_ssid, sizeof(out->wifi_ssid), false) ||
+      !read_len_string(buf, total, &offset, out->wifi_password, sizeof(out->wifi_password), true)) {
+    memset(out, 0, sizeof(*out));
+    return false;
+  }
+  memcpy(out->wifi_networks[0].ssid, out->wifi_ssid, sizeof(out->wifi_networks[0].ssid));
+  memcpy(out->wifi_networks[0].password, out->wifi_password, sizeof(out->wifi_networks[0].password));
+  out->wifi_network_count = 1U;
+  /* os_base_url left empty as explicit sentinel for Wi-Fi-only delta. */
+  return true;
+}
+
+bool iterate_kit_configuration_add_wifi_lru(
+    struct iterate_kit_configuration *configuration,
+    const char *ssid,
+    const char *password,
+    uint8_t max_slots) {
+  struct iterate_kit_wifi_network next[ITERATE_KIT_WIFI_MAX_NETWORKS];
+  uint8_t count = 0U;
+  size_t ssid_len;
+  size_t pass_len;
+
+  if (configuration == NULL || ssid == NULL || password == NULL) {
+    return false;
+  }
+  ssid_len = strlen(ssid);
+  pass_len = strlen(password);
+  if (ssid_len == 0U || ssid_len >= ITERATE_KIT_WIFI_SSID_CAPACITY ||
+      pass_len >= ITERATE_KIT_WIFI_PASSWORD_CAPACITY) {
+    return false;
+  }
+  if (max_slots == 0U || max_slots > ITERATE_KIT_WIFI_MAX_NETWORKS) {
+    max_slots = ITERATE_KIT_WIFI_MAX_NETWORKS;
+  }
+
+  memset(next, 0, sizeof(next));
+  memcpy(next[0].ssid, ssid, ssid_len + 1U);
+  memcpy(next[0].password, password, pass_len + 1U);
+  count = 1U;
+
+  const uint8_t existing = configuration->wifi_network_count <= ITERATE_KIT_WIFI_MAX_NETWORKS
+                               ? configuration->wifi_network_count
+                               : (uint8_t)ITERATE_KIT_WIFI_MAX_NETWORKS;
+  for (uint8_t i = 0U; i < existing && count < max_slots; ++i) {
+    if (configuration->wifi_networks[i].ssid[0] == '\0') continue;
+    if (strcmp(configuration->wifi_networks[i].ssid, ssid) == 0) continue;
+    next[count++] = configuration->wifi_networks[i];
+  }
+  if (existing == 0U && configuration->wifi_ssid[0] != '\0' &&
+      strcmp(configuration->wifi_ssid, ssid) != 0 && count < max_slots) {
+    snprintf(next[count].ssid, sizeof(next[count].ssid), "%s", configuration->wifi_ssid);
+    snprintf(next[count].password, sizeof(next[count].password), "%s", configuration->wifi_password);
+    ++count;
+  }
+
+  memcpy(configuration->wifi_networks, next, sizeof(configuration->wifi_networks));
+  configuration->wifi_network_count = count;
+  memcpy(configuration->wifi_ssid, next[0].ssid, sizeof(configuration->wifi_ssid));
+  memcpy(configuration->wifi_password, next[0].password, sizeof(configuration->wifi_password));
+  return true;
+}
+
 void iterate_kit_provisioning_assembler_reset(
     struct iterate_kit_provisioning_assembler *assembler) {
   if (assembler != NULL) {
@@ -79,7 +145,8 @@ void iterate_kit_provisioning_assembler_reset(
   }
 }
 
-bool iterate_kit_provisioning_frame_build(
+static bool build_frame_with_magic(
+    uint8_t magic,
     uint8_t session,
     uint8_t seq,
     uint8_t total,
@@ -94,7 +161,7 @@ bool iterate_kit_provisioning_frame_build(
     return false;
   }
   memset(out_frame, 0, ITERATE_KIT_PROVISIONING_FRAME_BYTES);
-  crc_buf[0] = (uint8_t)ITERATE_KIT_PROVISIONING_FRAME_MAGIC;
+  crc_buf[0] = magic;
   crc_buf[1] = session;
   crc_buf[2] = (uint8_t)(((seq & 0x0fU) << 4U) | (total & 0x0fU));
   crc_buf[3] = (uint8_t)data_len;
@@ -109,6 +176,30 @@ bool iterate_kit_provisioning_frame_build(
   out_frame[5] = (uint8_t)((crc >> 8U) & 0xffU);
   memcpy(out_frame + ITERATE_KIT_PROVISIONING_FRAME_HEADER_BYTES, data, data_len);
   return true;
+}
+
+bool iterate_kit_provisioning_frame_build(
+    uint8_t session,
+    uint8_t seq,
+    uint8_t total,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t out_frame[ITERATE_KIT_PROVISIONING_FRAME_BYTES]) {
+  return build_frame_with_magic(
+      (uint8_t)ITERATE_KIT_PROVISIONING_FRAME_MAGIC,
+      session, seq, total, data, data_len, out_frame);
+}
+
+bool iterate_kit_provisioning_wifi_add_frame_build(
+    uint8_t session,
+    uint8_t seq,
+    uint8_t total,
+    const uint8_t *data,
+    size_t data_len,
+    uint8_t out_frame[ITERATE_KIT_PROVISIONING_FRAME_BYTES]) {
+  return build_frame_with_magic(
+      (uint8_t)ITERATE_KIT_PROVISIONING_WIFI_ADD_MAGIC,
+      session, seq, total, data, data_len, out_frame);
 }
 
 enum iterate_kit_provisioning_frame_status iterate_kit_provisioning_assembler_feed(
@@ -129,7 +220,8 @@ enum iterate_kit_provisioning_frame_status iterate_kit_provisioning_assembler_fe
   if (assembler == NULL || frame == NULL || configuration == NULL) {
     return ITERATE_KIT_PROVISIONING_FRAME_IGNORED;
   }
-  if (frame[0] != (uint8_t)ITERATE_KIT_PROVISIONING_FRAME_MAGIC) {
+  if (frame[0] != (uint8_t)ITERATE_KIT_PROVISIONING_FRAME_MAGIC &&
+      frame[0] != (uint8_t)ITERATE_KIT_PROVISIONING_WIFI_ADD_MAGIC) {
     return ITERATE_KIT_PROVISIONING_FRAME_IGNORED;
   }
   sess = frame[1];
@@ -152,7 +244,8 @@ enum iterate_kit_provisioning_frame_status iterate_kit_provisioning_assembler_fe
     return ITERATE_KIT_PROVISIONING_FRAME_IGNORED;
   }
 
-  if (sess != assembler->session || tot != assembler->total) {
+  if (frame[0] != assembler->magic || sess != assembler->session || tot != assembler->total) {
+    assembler->magic = frame[0];
     assembler->session = sess;
     assembler->total = tot;
     assembler->mask = 0U;
@@ -177,7 +270,11 @@ enum iterate_kit_provisioning_frame_status iterate_kit_provisioning_assembler_fe
     memcpy(reassembled + off, assembler->chunks[i], assembler->lens[i]);
     off += assembler->lens[i];
   }
-  if (!unpack_compact_mind_config(reassembled, off, configuration)) {
+  const bool unpacked =
+      (assembler->magic == (uint8_t)ITERATE_KIT_PROVISIONING_WIFI_ADD_MAGIC)
+          ? unpack_compact_wifi_add(reassembled, off, configuration)
+          : unpack_compact_mind_config(reassembled, off, configuration);
+  if (!unpacked) {
     return ITERATE_KIT_PROVISIONING_FRAME_IGNORED;
   }
   return ITERATE_KIT_PROVISIONING_FRAME_COMPLETE;

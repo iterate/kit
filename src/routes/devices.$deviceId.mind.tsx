@@ -1,6 +1,11 @@
 import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, notFound } from "@tanstack/react-router";
-import { UsbIcon } from "lucide-react";
+import { UsbIcon, Volume2Icon } from "lucide-react";
+import {
+  chunkProvisioningPayload,
+  packCompactProvisioningConfig,
+  playAcousticFrames,
+} from "../firmware/audio-provisioning.ts";
 import { z } from "zod";
 import { IterateLogo } from "#/components/iterate-logo.tsx";
 import { KitChrome } from "#/components/kit-chrome.tsx";
@@ -112,6 +117,26 @@ function MindSetup() {
       statusVoice: input.statusVoice,
     }),
   });
+  const sendingSound = useMutation({
+    mutationFn: async (input: {
+      ssid: string;
+      password: string;
+      mindHost: string;
+      oauthToken: string;
+      clientId: string;
+    }) => {
+      const packed = packCompactProvisioningConfig({
+        wifiSsid: input.ssid,
+        wifiPassword: input.password,
+        mindHost: input.mindHost,
+        oauthToken: input.oauthToken,
+        clientId: input.clientId,
+      });
+      const frames = chunkProvisioningPayload(packed);
+      await playAcousticFrames(frames);
+      return { chunks: frames.length };
+    },
+  });
   const webSerial = "serial" in navigator;
   const refused = search.error ? search.error_description || search.error : null;
 
@@ -222,10 +247,54 @@ function MindSetup() {
                       <UsbIcon data-icon="inline-start" />
                       Flash device
                     </Button>
+                    <Button
+                      className="w-full"
+                      type="button"
+                      variant="outline"
+                      disabled={sendingSound.isPending}
+                      onClick={(event) => {
+                        const form = event.currentTarget.form;
+                        if (!form) return;
+                        const { wifi } = readWifiFields(new FormData(form));
+                        if (!wifi.ssid.trim()) return;
+                        sendingSound.mutate({
+                          ssid: wifi.ssid,
+                          password: wifi.password,
+                          mindHost: signIn.data.platformOrigin,
+                          oauthToken: signIn.data.refreshToken,
+                          clientId: signIn.data.clientId,
+                        });
+                      }}
+                    >
+                      {sendingSound.isPending ? (
+                        <>
+                          <Spinner /> Playing setup sound…
+                        </>
+                      ) : (
+                        <>
+                          <Volume2Icon data-icon="inline-start" />
+                          Or send over sound (already flashed / phone)
+                        </>
+                      )}
+                    </Button>
+                    {sendingSound.isSuccess && (
+                      <p className="text-xs text-muted-foreground">
+                        Sent full Mind + Wi-Fi setup ({sendingSound.data.chunks} bursts). Hold the
+                        device’s action button for 3 s if it is currently online.
+                      </p>
+                    )}
+                    {sendingSound.error && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {sendingSound.error instanceof Error
+                          ? sendingSound.error.message
+                          : String(sendingSound.error)}
+                      </p>
+                    )}
                     {!webSerial && (
-                      <p role="alert" data-type="error" className="text-xs text-destructive">
-                        This browser can’t reach USB devices (it has no Web Serial). Open this page
-                        in Chrome or Edge on a computer.
+                      <p className="text-xs text-muted-foreground">
+                        No USB Web Serial in this browser — use “Or send over sound” above if the
+                        device already has iterate firmware, or open this page in Chrome/Edge on a
+                        computer to flash via USB.
                       </p>
                     )}
                   </div>
