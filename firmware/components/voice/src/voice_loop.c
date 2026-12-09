@@ -3068,6 +3068,9 @@ bool iterate_kit_voice_loop_init(
   iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
   runtime.unprovisioned_mode = false;
   runtime.provisioning_mode_explicit = false;
+  runtime.view.provisioning_listening = false;
+  runtime.view.provisioning_receiving = false;
+  runtime.view.provisioning_success = false;
   atomic_store_explicit(&runtime.acoustic_listening, false, memory_order_release);
   atomic_store_explicit(&runtime.acoustic_hearing, false, memory_order_release);
   atomic_store_explicit(&runtime.acoustic_receiving, false, memory_order_release);

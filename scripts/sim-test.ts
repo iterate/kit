@@ -60,12 +60,18 @@ writeSineWav(micWav);
 
 const simArgs = [
   join(ROOT, "scripts", "sim.ts"),
-  "--target", values.target!,
-  "--mic-wav", micWav,
-  "--wav", spkWav,
-  "--tft-png", tftPng,
-  "--max-seconds", values["max-seconds"]!,
-  "--timeout", "30s",
+  "--target",
+  values.target!,
+  "--mic-wav",
+  micWav,
+  "--wav",
+  spkWav,
+  "--tft-png",
+  tftPng,
+  "--max-seconds",
+  values["max-seconds"]!,
+  "--timeout",
+  "30s",
 ];
 if (values.config) simArgs.push("--config", values.config);
 
@@ -81,19 +87,37 @@ if (res.status !== 0) {
 
 assert.match(log, /ESP-IDF:\s+v6\.1/, "expected ESP-IDF v6.1 boot banner");
 assert.match(log, /Found 8MB PSRAM device/, "expected 8 MB Octal PSRAM");
-assert.match(log, /ES8311 duplex audio ready at 16 kHz/, "expected ES8311 16 kHz duplex audio init");
+assert.match(
+  log,
+  /ES8311 duplex audio ready at 16 kHz/,
+  "expected ES8311 16 kHz duplex audio init",
+);
 assert.match(log, /wifi:connected with /, "expected unmodified Espressif Wi-Fi WPA2 association");
 assert.match(log, /esp_netif_handlers: sta ip: 10\.0\.2\.15/, "expected DHCP lease 10.0.2.15");
 assert.match(log, /transport state=websocket_connecting/, "expected WebSocket/TLS connect attempt");
-assert.match(log, /nat:\s+[1-9]\d* TCP connections \(0 failed\)/, "expected successful TLS/TCP NAT connection");
-assert.match(log, /i2s frames out:\s+[1-9]\d{4,}\s+\(i2s0 @ 16000 Hz\)/, "expected >10k I2S audio frames");
+assert.match(
+  log,
+  /nat:\s+[1-9]\d* TCP connections \(0 failed\)/,
+  "expected successful TLS/TCP NAT connection",
+);
+assert.match(
+  log,
+  /i2s frames out:\s+[1-9]\d{4,}\s+\(i2s0 @ 16000 Hz\)/,
+  "expected >10k I2S audio frames",
+);
 
 if (values.config) {
   assert.match(log, /transport state=ready/, "expected full Cap'n Web mount with real mind config");
 }
 
-assert.ok(existsSync(tftPng) && statSync(tftPng).size > 100, "expected non-empty AMOLED screenshot PNG");
-assert.ok(existsSync(spkWav) && statSync(spkWav).size > 44, "expected non-empty speaker WAV output");
+assert.ok(
+  existsSync(tftPng) && statSync(tftPng).size > 100,
+  "expected non-empty AMOLED screenshot PNG",
+);
+assert.ok(
+  existsSync(spkWav) && statSync(spkWav).size > 44,
+  "expected non-empty speaker WAV output",
+);
 
 console.log(
   `[sim-test] PASS (${elapsedMs} ms wall): target=${values.target} png=${statSync(tftPng).size}B wav=${statSync(spkWav).size}B`,

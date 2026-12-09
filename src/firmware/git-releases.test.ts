@@ -5,34 +5,35 @@ const DIGEST = "a".repeat(64);
 
 describe("git.iterate.com OTA firmware releases", () => {
   it("picks the newest valid release tag for a device and extracts url + sha256", async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify([
-          {
-            tag_name: "kit-firmware/satellite1/003112-2026-11-12-6b3356f",
-            assets: [
-              {
-                name: "iterate-kit-satellite1.bin",
-                browser_download_url:
-                  "https://git.iterate.com/repos/kit/releases/download/kit-firmware/satellite1/003112-2026-11-12-6b3356f/iterate-kit-satellite1.bin",
-                digest: `sha256:${"b".repeat(64)}`,
-              },
-            ],
-          },
-          {
-            tag_name: "kit-firmware/satellite1/003115-2026-12-08-99044b7",
-            assets: [
-              {
-                name: "iterate-kit-satellite1.bin",
-                browser_download_url:
-                  "https://git.iterate.com/repos/kit/releases/download/kit-firmware/satellite1/003115-2026-12-08-99044b7/iterate-kit-satellite1.bin",
-                digest: `sha256:${DIGEST}`,
-              },
-            ],
-          },
-        ]),
-        { status: 200 },
-      ),
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify([
+            {
+              tag_name: "kit-firmware/satellite1/003112-2026-11-12-6b3356f",
+              assets: [
+                {
+                  name: "iterate-kit-satellite1.bin",
+                  browser_download_url:
+                    "https://git.iterate.com/repos/kit/releases/download/kit-firmware/satellite1/003112-2026-11-12-6b3356f/iterate-kit-satellite1.bin",
+                  digest: `sha256:${"b".repeat(64)}`,
+                },
+              ],
+            },
+            {
+              tag_name: "kit-firmware/satellite1/003115-2026-12-08-99044b7",
+              assets: [
+                {
+                  name: "iterate-kit-satellite1.bin",
+                  browser_download_url:
+                    "https://git.iterate.com/repos/kit/releases/download/kit-firmware/satellite1/003115-2026-12-08-99044b7/iterate-kit-satellite1.bin",
+                  digest: `sha256:${DIGEST}`,
+                },
+              ],
+            },
+          ]),
+          { status: 200 },
+        ),
     );
 
     const release = await resolveGitIterateOtaRelease({
