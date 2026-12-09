@@ -27,7 +27,7 @@ struct iterate_kit_wake_word_buffer {
 typedef bool (*iterate_kit_wake_word_read_fn)(
     void *context, size_t offset, void *destination, size_t length);
 
-/** Validate the wire format emitted by esp-sr 2.4.7's model/pack_model.py
+/** Validate the wire format emitted by esp-sr's model/pack_model.py
  * before src/model_path.c's srmodel_load() walks it unchecked. The named
  * model must have exactly one nonempty data, index and metadata file, with
  * every file range inside the partition. */
@@ -66,6 +66,22 @@ void iterate_kit_wake_word_feed(const int16_t *samples, size_t count);
  * activity; the caller must also check the loop's call_active/wants_call.
  */
 bool iterate_kit_wake_word_take_detection(void);
+/** Name of the most recently detected wake word (e.g. "iterate", "ok_iterate",
+ * "jeeves", "ok_jeeves", or "jarvis"), for multi-wake-word context routing.
+ */
+const char *iterate_kit_wake_word_last_detected(void);
+/** Optional target context route (e.g. "/agents/main", "/agents/butler") carried
+ * by the most recently detected wake word in an IKWW1 bundle, or "" for default.
+ */
+const char *iterate_kit_wake_word_last_route_context(void);
+/** Validate an IKWW1 (.ikww) binary bundle, write it to the `model` flash
+ * partition, and hot-reload the active wake words without rebooting.
+ */
+bool iterate_kit_wake_word_install_bundle(const uint8_t *data, size_t length);
+/** Download an IKWW1 (.ikww) bundle over HTTPS on a background task, verify
+ * optional 32-byte SHA-256 + CRC32, flash to `model`, and hot-reload live.
+ */
+bool iterate_kit_wake_word_update_from_url(const char *url, const uint8_t *expected_sha256);
 /** Append detections, inferred model frames, model id (1 = Jarvis), maximum
  * inference wall time in microseconds, chunk samples, and queue overruns.
  * Compare wakeWordMaxUs with wakeWordChunkSamples * 1000000 / 16000.

@@ -37,6 +37,8 @@ static void fail_signal(struct iterate_kit_call_signal *cs, const char *reason) 
 
 static void maybe_pull(struct iterate_kit_call_signal *cs);
 
+static void request_snapshot_if_idle(struct iterate_kit_call_signal *cs);
+
 static void on_subscription_update(
     void *owner,
     uint32_t owner_epoch,
@@ -93,8 +95,14 @@ static void on_subscription_update(
     if (!is_on) {
       char key[ITERATE_KIT_CALL_TRACK_CAPACITY];
       snprintf(key, sizeof(key), "%s#%s:%s", ctx, src, trk);
+      if (strcmp(cs->pending_src, src) == 0 && strcmp(cs->pending_trk, trk) == 0) {
+        cs->pending_src[0] = '\0';
+        cs->pending_trk[0] = '\0';
+      }
       if (strcmp(key, cs->subscribed_track) == 0) {
         cs->subscribed_track[0] = '\0';
+        cs->sub_session_id[0] = '\0';
+        request_snapshot_if_idle(cs);
       }
       continue;
     }
@@ -117,7 +125,11 @@ static void on_pull_complete(
   req->pending = false;
   if (!cs || req->epoch != cs->epoch) return;
   if (!result || result->kind != CAPNWEB_RESULT_VALUE) {
-    fail_signal(cs, "media.pull rejected");
+    /* A pull can race with AI track SFU registration or a participant leaving;
+     * keep our publish live and re-snapshot so the track is retried cleanly. */
+    cs->subscribed_track[0] = '\0';
+    snprintf(cs->last_error, sizeof(cs->last_error), "media.pull rejected");
+    request_snapshot_if_idle(cs);
     return;
   }
   struct capnweb_value sid_val, sdp_val;
@@ -133,10 +145,12 @@ static void on_pull_complete(
       cs->cb.on_remote_sdp(cs->cb.context, cs->sdp_scratch, true);
     }
   }
+  /* If another track arrived while this pull was in flight, pull it now. */
+  maybe_pull(cs);
 }
 
 static void maybe_pull(struct iterate_kit_call_signal *cs) {
-  if (!cs->published || !cs->has_media_facet || cs->req_pull.pending) return;
+  if (!cs->has_media_facet || cs->req_pull.pending) return;
   if (cs->pending_src[0] == '\0' || cs->pending_trk[0] == '\0') return;
 
   char key[ITERATE_KIT_CALL_TRACK_CAPACITY];
@@ -168,18 +182,14 @@ static void maybe_pull(struct iterate_kit_call_signal *cs) {
   tracks_arr.value.array.values = &addr_obj;
   tracks_arr.value.array.count = 1U;
 
-  struct capnweb_expression sid_e = expr_str(cs->sub_session_id);
-  struct capnweb_object_field input_fields[2];
+  /* esp_peer handles one audio m-line per RECV_ONLY session, so always pull
+   * into a fresh single-track subscriber session when switching tracks. */
+  cs->sub_session_id[0] = '\0';
+  struct capnweb_object_field input_fields[1];
   input_fields[0].key.data = "tracks";
   input_fields[0].key.length = 6U;
   input_fields[0].value = &tracks_arr;
   size_t field_count = 1U;
-  if (cs->sub_session_id[0] != '\0') {
-    input_fields[1].key.data = "subscriberSessionId";
-    input_fields[1].key.length = 19U;
-    input_fields[1].value = &sid_e;
-    field_count = 2U;
-  }
 
   struct capnweb_expression input_obj;
   input_obj.kind = CAPNWEB_EXPRESSION_OBJECT;
@@ -298,36 +308,12 @@ static void on_ice_complete(
 }
 
 static void send_join_if_ready(struct iterate_kit_call_signal *cs) {
-  if (cs->state != ITERATE_KIT_CALL_SIGNAL_OPENING || cs->joined_sent) return;
+  if (cs->state != ITERATE_KIT_CALL_SIGNAL_OPENING || cs->req_ice.pending) return;
   if (!cs->has_media_facet) return;
   if (!cs->subscription || cs->subscription->state != ITERATE_KIT_SUBSCRIPTION_OPEN) return;
 
-  cs->joined_sent = true;
-
-  /* 1. Append call/join-requested (and voice/session-requested if starting an AI call). */
-  char events_json[512];
-  int n;
-  if (cs->invite_ai) {
-    n = snprintf(
-        events_json,
-        sizeof(events_json),
-        "[{\"type\":\"call/join-requested\",\"payload\":{\"page\":\"%s\",\"name\":\"%s\"}},"
-        "{\"type\":\"voice/session-requested\",\"payload\":{\"facet\":\"voice-openai\"}}]",
-        cs->page,
-        cs->device);
-  } else {
-    n = snprintf(
-        events_json,
-        sizeof(events_json),
-        "[{\"type\":\"call/join-requested\",\"payload\":{\"page\":\"%s\",\"name\":\"%s\"}}]",
-        cs->page,
-        cs->device);
-  }
-  if (n > 0 && (size_t)n < sizeof(events_json)) {
-    (void)iterate_kit_stream_append(cs->call_stream, events_json, (size_t)n);
-  }
-
-  /* 2. Fetch TURN/STUN servers from MediaFacet. */
+  /* Fetch TURN/STUN servers from MediaFacet (call/join-requested was already
+   * appended at t=0 in start() so voice-openai boots in parallel). */
   cs->req_ice.pending = true;
   cs->req_ice.epoch = cs->epoch;
   cs->req_ice.cs = cs;
@@ -432,10 +418,15 @@ static void on_snapshot_complete(
     if (!capnweb_value_object_get(&s_val, "tracks", &tracks_val)) continue;
     size_t tcount = object_entry_count(&tracks_val);
     for (size_t j = 0U; j < tcount; ++j) {
-      struct capnweb_value t_val, kind_val, trk_val;
+      struct capnweb_value t_val, kind_val, trk_val, on_val;
+      bool is_on = true;
       char trk[64];
       size_t tlen = 0U;
       if (!object_value_at(&tracks_val, j, &t_val)) continue;
+      if (capnweb_value_object_get(&t_val, "on", &on_val) &&
+          capnweb_value_get_boolean(&on_val, &is_on) && !is_on) {
+        continue;
+      }
       if (!capnweb_value_object_get(&t_val, "kind", &kind_val) ||
           !capnweb_value_string_equals(&kind_val, "audio")) {
         continue;
@@ -450,6 +441,43 @@ static void on_snapshot_complete(
         return;
       }
     }
+  }
+}
+
+static void request_snapshot_if_idle(struct iterate_kit_call_signal *cs) {
+  if (!cs || !cs->published || !cs->has_media_facet) return;
+  if (cs->subscribed_track[0] != '\0' || cs->pending_src[0] != '\0' || cs->req_snapshot.pending) {
+    return;
+  }
+  cs->req_snapshot.pending = true;
+  cs->req_snapshot.epoch = cs->epoch;
+  cs->req_snapshot.cs = cs;
+  if (capnweb_session_call_expressions(
+          cs->session,
+          cs->media_facet,
+          snapshot_path,
+          1U,
+          NULL,
+          0U,
+          on_snapshot_complete,
+          &cs->req_snapshot) != CAPNWEB_OK) {
+    cs->req_snapshot.pending = false;
+  }
+}
+
+static void send_attach_requested(struct iterate_kit_call_signal *cs) {
+  if (!cs || !cs->call_stream || cs->source[0] == '\0') return;
+  char attach_json[512];
+  int n = snprintf(
+      attach_json,
+      sizeof(attach_json),
+      "[{\"type\":\"call/attach-requested\",\"payload\":{\"page\":\"%s\","
+      "\"address\":{\"context\":\"%s\",\"source\":\"%s\"}}}]",
+      cs->page,
+      cs->call_context,
+      cs->source);
+  if (n > 0 && (size_t)n < sizeof(attach_json)) {
+    (void)iterate_kit_stream_append(cs->call_stream, attach_json, (size_t)n);
   }
 }
 
@@ -480,26 +508,14 @@ static void on_publish_complete(
 
   cs->published = true;
   cs->state = ITERATE_KIT_CALL_SIGNAL_LIVE;
+  /* Attach our published mic source to our CallFacet participant so voice-openai
+   * and other room participants receive our audio (matches call-engine.js). */
+  send_attach_requested(cs);
   if (cs->cb.on_remote_sdp) {
     cs->cb.on_remote_sdp(cs->cb.context, cs->sdp_scratch, false);
   }
   maybe_pull(cs);
-  if (cs->subscribed_track[0] == '\0' && cs->pending_src[0] == '\0' && !cs->req_snapshot.pending) {
-    cs->req_snapshot.pending = true;
-    cs->req_snapshot.epoch = cs->epoch;
-    cs->req_snapshot.cs = cs;
-    if (capnweb_session_call_expressions(
-            cs->session,
-            cs->media_facet,
-            snapshot_path,
-            1U,
-            NULL,
-            0U,
-            on_snapshot_complete,
-            &cs->req_snapshot) != CAPNWEB_OK) {
-      cs->req_snapshot.pending = false;
-    }
-  }
+  request_snapshot_if_idle(cs);
 }
 
 static void on_confirm_complete(
@@ -530,7 +546,103 @@ static void on_unpublish_complete(
   req->pending = false;
 }
 
-enum capnweb_status iterate_kit_call_signal_start(
+static const char *const open_device_socket_path[] = {"openDeviceSocket"};
+static const char *const close_device_socket_path[] = {"closeDeviceSocket"};
+
+static void on_device_socket_complete(
+    void *context,
+    const struct capnweb_result *result) {
+  struct iterate_kit_call_signal_req *req = (struct iterate_kit_call_signal_req *)context;
+  struct iterate_kit_call_signal *cs = req->cs;
+  req->pending = false;
+  if (!cs || req->epoch != cs->epoch) return;
+  if (!result || result->kind != CAPNWEB_RESULT_VALUE) {
+    fail_signal(cs, "call.openDeviceSocket failed");
+    return;
+  }
+  struct capnweb_value url_val;
+  size_t url_len = 0U;
+  char url[512];
+  if (!capnweb_value_object_get(&result->value, "url", &url_val) ||
+      capnweb_value_copy_string(&url_val, url, sizeof(url), &url_len) != CAPNWEB_OK ||
+      url_len == 0U) {
+    fail_signal(cs, "call.openDeviceSocket missing url");
+    return;
+  }
+  cs->state = ITERATE_KIT_CALL_SIGNAL_LIVE;
+  if (cs->cb.on_device_socket) {
+    cs->cb.on_device_socket(cs->cb.context, url);
+  }
+}
+
+static void on_call_facet_complete(
+    void *context,
+    const struct capnweb_result *result) {
+  struct iterate_kit_call_signal_req *req = (struct iterate_kit_call_signal_req *)context;
+  struct iterate_kit_call_signal *cs = req->cs;
+  req->pending = false;
+  if (!cs || req->epoch != cs->epoch) return;
+  if (!result || result->kind != CAPNWEB_RESULT_VALUE ||
+      !capnweb_value_get_remote_capability(&result->value, &cs->call_facet)) {
+    fail_signal(cs, "facets.get(call) failed");
+    return;
+  }
+  cs->has_call_facet = true;
+
+  struct capnweb_expression page_e = expr_str(cs->page);
+  struct capnweb_expression name_e = expr_str(cs->device);
+  struct capnweb_expression framed_e;
+  framed_e.kind = CAPNWEB_EXPRESSION_BOOLEAN;
+  framed_e.value.boolean = true;
+  struct capnweb_expression standby_e;
+  standby_e.kind = CAPNWEB_EXPRESSION_BOOLEAN;
+  standby_e.value.boolean = cs->standby_only;
+  struct capnweb_object_field fields[4];
+  fields[0].key.data = "page";
+  fields[0].key.length = 4U;
+  fields[0].value = &page_e;
+  fields[1].key.data = "name";
+  fields[1].key.length = 4U;
+  fields[1].value = &name_e;
+  fields[2].key.data = "framed";
+  fields[2].key.length = 6U;
+  fields[2].value = &framed_e;
+  fields[3].key.data = "standby";
+  fields[3].key.length = 7U;
+  fields[3].value = &standby_e;
+
+  struct capnweb_expression input_obj;
+  input_obj.kind = CAPNWEB_EXPRESSION_OBJECT;
+  input_obj.value.object.fields = fields;
+  input_obj.value.object.count = 4U;
+
+  cs->req_device_socket.pending = true;
+  cs->req_device_socket.epoch = cs->epoch;
+  cs->req_device_socket.cs = cs;
+  enum capnweb_status st = capnweb_session_call_expressions(
+      cs->session,
+      cs->call_facet,
+      open_device_socket_path,
+      1U,
+      &input_obj,
+      1U,
+      on_device_socket_complete,
+      &cs->req_device_socket);
+  if (st != CAPNWEB_OK) {
+    cs->req_device_socket.pending = false;
+    fail_signal(cs, "call.openDeviceSocket send failed");
+  }
+}
+
+static void on_close_device_socket_complete(
+    void *context,
+    const struct capnweb_result *result) {
+  struct iterate_kit_call_signal_req *req = (struct iterate_kit_call_signal_req *)context;
+  (void)result;
+  if (req) req->pending = false;
+}
+
+static enum capnweb_status call_signal_start_internal(
     struct iterate_kit_call_signal *cs,
     const struct iterate_kit_call_signal_callbacks *callbacks,
     struct capnweb_session *session,
@@ -539,8 +651,10 @@ enum capnweb_status iterate_kit_call_signal_start(
     const char *call_context,
     const char *page,
     const char *device,
-    bool invite_ai) {
-  if (!cs || !callbacks || !session || !call_stream || !subscription ||
+    bool invite_ai,
+    bool standby_only,
+    bool reuse_device_socket) {
+  if (!cs || !callbacks || !session || !call_stream || (!standby_only && !subscription) ||
       !call_context || !*call_context || !page || !*page || !device || !*device) {
     return CAPNWEB_E_INVALID_ARGUMENT;
   }
@@ -557,6 +671,10 @@ enum capnweb_status iterate_kit_call_signal_start(
   struct iterate_kit_call_signal_req saved_pull = cs->req_pull;
   struct iterate_kit_call_signal_req saved_renegotiate = cs->req_renegotiate;
   struct iterate_kit_call_signal_req saved_unpublish = cs->req_unpublish;
+  struct iterate_kit_call_signal_req saved_call_facet = cs->req_call_facet;
+  struct iterate_kit_call_signal_req saved_device_socket = cs->req_device_socket;
+  struct capnweb_remote_capability saved_call_cap = cs->call_facet;
+  const bool had_call_cap = cs->has_call_facet;
   memset(cs, 0, sizeof(*cs));
   cs->req_facet = saved_facet;
   cs->req_ice = saved_ice;
@@ -566,49 +684,112 @@ enum capnweb_status iterate_kit_call_signal_start(
   cs->req_pull = saved_pull;
   cs->req_renegotiate = saved_renegotiate;
   cs->req_unpublish = saved_unpublish;
+  cs->req_call_facet = saved_call_facet;
+  cs->req_device_socket = saved_device_socket;
+  if (reuse_device_socket && had_call_cap) {
+    cs->call_facet = saved_call_cap;
+    cs->has_call_facet = true;
+  }
   cs->epoch = next_epoch;
   cs->cb = *callbacks;
   cs->session = session;
   cs->call_stream = call_stream;
   cs->subscription = subscription;
   cs->invite_ai = invite_ai;
+  cs->standby_only = standby_only;
+  cs->reuse_device_socket = reuse_device_socket;
   snprintf(cs->call_context, sizeof(cs->call_context), "%s", call_context);
   snprintf(cs->page, sizeof(cs->page), "%s", page);
   snprintf(cs->device, sizeof(cs->device), "%s", device);
   snprintf(cs->source, sizeof(cs->source), "device-%s", page);
-  cs->state = ITERATE_KIT_CALL_SIGNAL_OPENING;
+  cs->state = reuse_device_socket ? ITERATE_KIT_CALL_SIGNAL_LIVE : ITERATE_KIT_CALL_SIGNAL_OPENING;
 
-  enum capnweb_status st = iterate_kit_stream_subscription_open(
-      subscription,
-      call_stream,
-      cs->page,
-      call_consumed_events,
-      sizeof(call_consumed_events) / sizeof(call_consumed_events[0]),
-      on_subscription_update,
-      cs,
-      cs->epoch);
-  if (st != CAPNWEB_OK) {
-    fail_signal(cs, "subscription open failed");
-    return st;
+  if (reuse_device_socket) {
+    /* Standby PCM WebSocket is already connected: only append call/join-requested! */
+  } else if (cs->cb.on_device_socket != NULL) {
+    /* Fast binary PCM WebSocket path: mint a signed DeviceLeg socket directly on
+     * CallFacet in parallel with call/join-requested (zero SFU / DTLS / ICE). */
+    struct capnweb_expression arg = expr_str("call");
+    cs->req_call_facet.pending = true;
+    cs->req_call_facet.epoch = cs->epoch;
+    cs->req_call_facet.cs = cs;
+    enum capnweb_status st = capnweb_session_call_expressions(
+        session,
+        call_stream->capability,
+        facets_get_path,
+        2U,
+        &arg,
+        1U,
+        on_call_facet_complete,
+        &cs->req_call_facet);
+    if (st != CAPNWEB_OK) {
+      cs->req_call_facet.pending = false;
+      fail_signal(cs, "facets.get(call) send failed");
+      return st;
+    }
+    if (standby_only) {
+      return CAPNWEB_OK;
+    }
+  } else {
+    enum capnweb_status st = iterate_kit_stream_subscription_open(
+        subscription,
+        call_stream,
+        cs->page,
+        call_consumed_events,
+        sizeof(call_consumed_events) / sizeof(call_consumed_events[0]),
+        on_subscription_update,
+        cs,
+        cs->epoch);
+    if (st != CAPNWEB_OK) {
+      fail_signal(cs, "subscription open failed");
+      return st;
+    }
+
+    struct capnweb_expression arg = expr_str("media");
+    cs->req_facet.pending = true;
+    cs->req_facet.epoch = cs->epoch;
+    cs->req_facet.cs = cs;
+    st = capnweb_session_call_expressions(
+        session,
+        call_stream->capability,
+        facets_get_path,
+        2U,
+        &arg,
+        1U,
+        on_facet_complete,
+        &cs->req_facet);
+    if (st != CAPNWEB_OK) {
+      cs->req_facet.pending = false;
+      fail_signal(cs, "facets.get(media) send failed");
+      return st;
+    }
   }
 
-  struct capnweb_expression arg = expr_str("media");
-  cs->req_facet.pending = true;
-  cs->req_facet.epoch = cs->epoch;
-  cs->req_facet.cs = cs;
-  st = capnweb_session_call_expressions(
-      session,
-      call_stream->capability,
-      facets_get_path,
-      2U,
-      &arg,
-      1U,
-      on_facet_complete,
-      &cs->req_facet);
-  if (st != CAPNWEB_OK) {
-    cs->req_facet.pending = false;
-    fail_signal(cs, "facets.get(media) send failed");
-    return st;
+  /* Append call/join-requested (and voice/session-requested) immediately at t=0
+   * so CallFacet & voice-openai boot in parallel with subscription + media facet. */
+  cs->joined_sent = true;
+  {
+    char events_json[512];
+    int n;
+    if (cs->invite_ai) {
+      n = snprintf(
+          events_json,
+          sizeof(events_json),
+          "[{\"type\":\"call/join-requested\",\"payload\":{\"page\":\"%s\",\"name\":\"%s\"}},"
+          "{\"type\":\"voice/session-requested\",\"payload\":{\"facet\":\"voice-gemini\"}}]",
+          cs->page,
+          cs->device);
+    } else {
+      n = snprintf(
+          events_json,
+          sizeof(events_json),
+          "[{\"type\":\"call/join-requested\",\"payload\":{\"page\":\"%s\",\"name\":\"%s\"}}]",
+          cs->page,
+          cs->device);
+    }
+    if (n > 0 && (size_t)n < sizeof(events_json)) {
+      (void)iterate_kit_stream_append(cs->call_stream, events_json, (size_t)n);
+    }
   }
   return CAPNWEB_OK;
 }
@@ -709,6 +890,9 @@ enum capnweb_status iterate_kit_call_signal_confirm(
     return CAPNWEB_OK;
   }
   cs->confirmed = true;
+  /* Re-send call/attach-requested idempotently now that ICE+DTLS is connected,
+   * guaranteeing it lands after call/joined even on a cold CallFacet DO. */
+  send_attach_requested(cs);
   struct capnweb_expression args[2];
   args[0] = expr_str(cs->source);
   args[1] = expr_str(cs->pub_session_id);
@@ -771,10 +955,27 @@ enum capnweb_status iterate_kit_call_signal_renegotiate(
   return st;
 }
 
-enum capnweb_status iterate_kit_call_signal_leave(
-    struct iterate_kit_call_signal *cs) {
+static enum capnweb_status call_signal_leave_internal(
+    struct iterate_kit_call_signal *cs, bool keep_device_socket) {
   if (!cs) return CAPNWEB_E_INVALID_ARGUMENT;
   cs->epoch++;
+  if (!keep_device_socket && cs->has_call_facet && cs->session) {
+    struct capnweb_expression arg = expr_str(cs->page);
+    cs->req_device_socket.pending = true;
+    cs->req_device_socket.epoch = cs->epoch;
+    cs->req_device_socket.cs = cs;
+    (void)capnweb_session_call_expressions(
+        cs->session,
+        cs->call_facet,
+        close_device_socket_path,
+        1U,
+        &arg,
+        1U,
+        on_close_device_socket_complete,
+        &cs->req_device_socket);
+    (void)capnweb_session_release_remote(cs->session, cs->call_facet);
+    cs->has_call_facet = false;
+  }
   if (cs->has_media_facet && cs->session) {
     if (cs->published) {
       struct capnweb_expression args[2];
@@ -821,10 +1022,74 @@ enum capnweb_status iterate_kit_call_signal_leave(
   return CAPNWEB_OK;
 }
 
+enum capnweb_status iterate_kit_call_signal_start(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, subscription,
+      call_context, page, device, invite_ai, false, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_start_reuse_socket(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, subscription,
+      call_context, page, device, invite_ai, false, true);
+}
+
+enum capnweb_status iterate_kit_call_signal_prewarm(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    const char *call_context,
+    const char *page,
+    const char *device) {
+  return call_signal_start_internal(
+      cs, callbacks, session, call_stream, NULL,
+      call_context, page, device, false, true, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_leave(
+    struct iterate_kit_call_signal *cs) {
+  return call_signal_leave_internal(cs, false);
+}
+
+enum capnweb_status iterate_kit_call_signal_leave_keep_socket(
+    struct iterate_kit_call_signal *cs) {
+  return call_signal_leave_internal(cs, true);
+}
+
 void iterate_kit_call_signal_session_ended(struct iterate_kit_call_signal *cs) {
   if (!cs) return;
   cs->epoch++;
+  cs->req_facet.pending = false;
+  cs->req_ice.pending = false;
+  cs->req_publish.pending = false;
+  cs->req_confirm.pending = false;
+  cs->req_unpublish.pending = false;
+  cs->req_pull.pending = false;
+  cs->req_renegotiate.pending = false;
+  cs->req_snapshot.pending = false;
+  cs->req_call_facet.pending = false;
+  cs->req_device_socket.pending = false;
   cs->has_media_facet = false;
+  cs->has_call_facet = false;
   cs->published = false;
   cs->confirmed = false;
   cs->joined_sent = false;

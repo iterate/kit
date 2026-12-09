@@ -75,6 +75,9 @@ void iterate_kit_i2s_codec_abort(void);
  * Latest-frame mic peaks and the lifetime gain-clipped count are retained.
  */
 void iterate_kit_i2s_codec_reset_echo_peaks(void);
+/** Read or update table-owned capture slot and make-up gain at runtime (debug tuning). */
+void iterate_kit_i2s_codec_get_capture_tuning(uint8_t *slot, uint8_t *gain);
+void iterate_kit_i2s_codec_set_capture_tuning(uint8_t slot, uint8_t gain);
 
 /** The shared mailbox operations and default properties. extra->start can
  * hand these to the loop before open_codec initializes start_over; no read

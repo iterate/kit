@@ -86,8 +86,12 @@ bool iterate_kit_voice_playback_clock_ready(
    * covers it — and it arrives sooner, because the marker trails the audio by
    * the sender's 700 ms tail silence.
    */
-  if (clock->priming &&
-      queued_bytes < ITERATE_KIT_VOICE_SPEAKER_PREFILL_BYTES) {
+  const uint32_t prefill_bytes = clock->prefill_bytes_override > 0U
+      ? clock->prefill_bytes_override
+      : ITERATE_KIT_VOICE_SPEAKER_PREFILL_BYTES;
+  const uint32_t prime_wait_ms =
+      prefill_bytes / (ITERATE_KIT_VOICE_FRAME_BYTES / ITERATE_KIT_VOICE_FRAME_MS);
+  if (clock->priming && queued_bytes < prefill_bytes) {
     /*
      * PRIMING ENDS ON TIME AS WELL AS ON BYTES. An answer shorter than the
      * prefill never fills it and its end marker is 700 ms of silence away,
@@ -100,7 +104,7 @@ bool iterate_kit_voice_playback_clock_ready(
      */
     if (queued_bytes == 0U) return false;
     if (clock->priming_since_ms == 0U) clock->priming_since_ms = now_ms;
-    if (now_ms - clock->priming_since_ms < ITERATE_KIT_VOICE_SPEAKER_PRIME_WAIT_MS) {
+    if (now_ms - clock->priming_since_ms < prime_wait_ms) {
       return false;
     }
   }

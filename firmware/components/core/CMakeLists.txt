@@ -1,5 +1,7 @@
 set(ITERATE_KIT_CORE_SOURCES
+  src/acoustic_rx.c
   src/announcer.c
+  src/audio_player.c
   src/base64.c
   src/button.c
   src/call_signal.c
@@ -8,11 +10,13 @@ set(ITERATE_KIT_CORE_SOURCES
   src/conversation_overlay.c
   src/conversation_ring.c
   src/face_wake.c
+  src/ima_adpcm.c
   src/itx_connection.c
   src/itx_credential_retry.c
   src/itx_mount.c
   src/itx_outbox_sender.c
   src/peer.c
+  src/provisioning_frame.c
   src/retry_gate.c
   src/session_grammar.c
   src/spsc_ring.c

@@ -12,6 +12,11 @@
 #include "esp_random.h"
 #include "esp_tls.h"
 #include "esp_tls_crypto.h"
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
+#endif
 
 /*
  * ESP-TLS as a byte stream. The WebSocket client above owns every frame
@@ -89,6 +94,12 @@ static bool configure_socket(struct iterate_kit_esp_tls_stream *stream) {
   return true;
 }
 
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+static portMUX_TYPE tls_ticket_lock = portMUX_INITIALIZER_UNLOCKED;
+static char tls_ticket_host[ITERATE_KIT_WEBSOCKET_HOST_CAPACITY];
+static esp_tls_client_session_t *tls_ticket_session;
+#endif
+
 static enum iterate_kit_byte_stream_result stream_connect(void *context) {
   struct iterate_kit_esp_tls_stream *stream = context;
   tls_keep_alive_cfg_t keep_alive = {
@@ -97,13 +108,25 @@ static enum iterate_kit_byte_stream_result stream_connect(void *context) {
     .keep_alive_interval = KEEP_ALIVE_INTERVAL_SECONDS,
     .keep_alive_count = KEEP_ALIVE_PROBES,
   };
-  const esp_tls_cfg_t configuration = {
+  esp_tls_cfg_t configuration = {
     .timeout_ms = stream->timeout_ms,
     .keep_alive_cfg = &keep_alive,
     .crt_bundle_attach =
         stream->endpoint->secure ? esp_crt_bundle_attach : NULL,
     .is_plain_tcp = !stream->endpoint->secure,
   };
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+  esp_tls_client_session_t *resumed = NULL;
+  if (stream->endpoint->secure) {
+    portENTER_CRITICAL(&tls_ticket_lock);
+    if (tls_ticket_session != NULL &&
+        strcmp(tls_ticket_host, stream->endpoint->host) == 0) {
+      resumed = tls_ticket_session;
+    }
+    portEXIT_CRITICAL(&tls_ticket_lock);
+    configuration.client_session = resumed;
+  }
+#endif
   int result;
   destroy(stream);
   stream->tls = esp_tls_init();
@@ -117,6 +140,34 @@ static enum iterate_kit_byte_stream_result stream_connect(void *context) {
       stream->endpoint->port,
       &configuration,
       stream->tls);
+#ifdef CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS
+  if (result != 1 && resumed != NULL) {
+    /* Cached ticket expired or rejected; retry once with a full handshake. */
+    destroy(stream);
+    configuration.client_session = NULL;
+    stream->tls = esp_tls_init();
+    if (stream->tls != NULL) {
+      result = esp_tls_conn_new_sync(
+          stream->endpoint->host,
+          (int)strlen(stream->endpoint->host),
+          stream->endpoint->port,
+          &configuration,
+          stream->tls);
+    }
+  }
+  if (result == 1 && stream->endpoint->secure) {
+    esp_tls_client_session_t *fresh = esp_tls_get_client_session(stream->tls);
+    if (fresh != NULL) {
+      esp_tls_client_session_t *old = NULL;
+      portENTER_CRITICAL(&tls_ticket_lock);
+      old = tls_ticket_session;
+      tls_ticket_session = fresh;
+      snprintf(tls_ticket_host, sizeof(tls_ticket_host), "%s", stream->endpoint->host);
+      portEXIT_CRITICAL(&tls_ticket_lock);
+      if (old != NULL) esp_tls_free_client_session(old);
+    }
+  }
+#endif
   if (result != 1) {
     remember_failure(stream, result, errno);
     destroy(stream);

@@ -56,6 +56,9 @@ static struct {
   uint32_t pongs;
   uint32_t frames_received;
   char restart_note[128];
+  bool unprovisioned;
+  bool has_written_configuration;
+  struct iterate_kit_configuration written_configuration;
 } platform;
 
 void iterate_kit_fake_platform_reset(void) {
@@ -167,6 +170,15 @@ iterate_kit_platform_read_provisioning(
     result.status = ITERATE_KIT_PLATFORM_PROVISIONING_INVALID_ARGUMENT;
     return result;
   }
+  if (platform.unprovisioned) {
+    result.status = ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED;
+    return result;
+  }
+  if (platform.has_written_configuration) {
+    *configuration = platform.written_configuration;
+    result.status = ITERATE_KIT_PLATFORM_PROVISIONING_OK;
+    return result;
+  }
   memset(configuration, 0, sizeof(*configuration));
   (void)snprintf(
       configuration->wifi_ssid, sizeof(configuration->wifi_ssid), "%s",
@@ -190,6 +202,33 @@ iterate_kit_platform_read_provisioning(
 const char *iterate_kit_platform_provisioning_status_name(
     enum iterate_kit_platform_provisioning_status status) {
   return status == ITERATE_KIT_PLATFORM_PROVISIONING_OK ? "ok" : "fake-failure";
+}
+
+struct iterate_kit_platform_provisioning_result
+iterate_kit_platform_write_provisioning(
+    const struct iterate_kit_configuration *configuration) {
+  struct iterate_kit_platform_provisioning_result result;
+  memset(&result, 0, sizeof(result));
+  if (configuration == NULL) {
+    result.status = ITERATE_KIT_PLATFORM_PROVISIONING_INVALID_ARGUMENT;
+    return result;
+  }
+  platform.written_configuration = *configuration;
+  platform.has_written_configuration = true;
+  platform.unprovisioned = false;
+  result.status = ITERATE_KIT_PLATFORM_PROVISIONING_OK;
+  return result;
+}
+
+void iterate_kit_fake_platform_set_unprovisioned(bool unprovisioned) {
+  platform.unprovisioned = unprovisioned;
+}
+
+bool iterate_kit_fake_platform_written_configuration(
+    struct iterate_kit_configuration *out) {
+  if (!platform.has_written_configuration) return false;
+  if (out != NULL) *out = platform.written_configuration;
+  return true;
 }
 
 /* --- restart bookkeeping -------------------------------------------------- */

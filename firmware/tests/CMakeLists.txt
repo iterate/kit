@@ -58,11 +58,18 @@ iterate_kit_add_test(iterate-kit-board-table-test
   INCLUDES fakes/board ../platforms/iterate_esp_idf/components/board/include
   LINK iterate-kit-voice iterate-kit-audio iterate-kit-core)
 
-# Exact WakeNet chunk assembly is pure; inference remains an ESP bench check.
+# Exact WakeNet chunk assembly and IKWW1 bundle parsing are pure; inference
+# remains an ESP bench check.
 iterate_kit_add_test(iterate-kit-wake-word-test
-  wake_word_test.c ../platforms/iterate_esp_idf/components/board/wake_word.c
-  INCLUDES ../platforms/iterate_esp_idf/components/board/include)
+  wake_word_test.c
+  ../platforms/iterate_esp_idf/components/board/wake_word.c
+  ../platforms/iterate_esp_idf/components/board_wake_word/custom_tcn/wake_word_bundle.c
+  INCLUDES
+    ../platforms/iterate_esp_idf/components/board/include
+    ../platforms/iterate_esp_idf/components/board_wake_word/custom_tcn)
 
+iterate_kit_add_core_test(
+  iterate-kit-acoustic-provisioning-test acoustic_provisioning_test.c)
 iterate_kit_add_core_test(iterate-kit-atomic-test atomic_test.c)
 iterate_kit_add_core_test(iterate-kit-button-test button_test.c)
 iterate_kit_add_core_test(iterate-kit-configuration-test configuration_test.c)
@@ -131,6 +138,13 @@ iterate_kit_add_test(
   iterate-kit-voice-loop-credential-test voice_loop_credential_test.c
   STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes)
 
+# End-to-end acoustic provisioning (unprovisioned boot + healthy reprovisioning
+# after Spotify Ogg Vorbis speaker playback, with royal-blue pulse LED).
+iterate_kit_add_test(
+  iterate-kit-voice-loop-acoustic-provisioning-test
+  voice_loop_acoustic_provisioning_test.c
+  STD 11 LINK iterate-kit-voice iterate-kit-esp-idf-fakes iterate-kit-audio m)
+
 iterate_kit_add_test(iterate-kit-announcer-test announcer_test.c
   LINK iterate-kit-core)
 iterate_kit_add_test(iterate-kit-audio-interfaces-test audio_interfaces_test.c
@@ -143,6 +157,9 @@ iterate_kit_add_test(iterate-kit-health-fields-test health_fields_test.c
   LINK iterate-kit-capabilities)
 
 iterate_kit_add_test(iterate-kit-health-test health_test.c
+  LINK iterate-kit-capabilities)
+iterate_kit_add_test(iterate-kit-conversation-capability-test
+  conversation_capability_test.c
   LINK iterate-kit-capabilities)
 
 iterate_kit_add_test(iterate-kit-system-update-test system_update_test.c
@@ -289,3 +306,10 @@ iterate_kit_add_test(iterate-kit-screen-test screen_test.c
 
 iterate_kit_add_test(iterate-kit-face-capability-test face_capability_test.c
   LINK iterate-kit-capabilities iterate-kit-avatar)
+
+iterate_kit_add_core_test(iterate-kit-ima-adpcm-test ima_adpcm_test.c)
+iterate_kit_add_core_test(iterate-kit-audio-player-test audio_player_test.c)
+iterate_kit_add_test(iterate-kit-ogg-vorbis-stream-test ogg_vorbis_stream_test.c
+  LINK iterate-kit-audio m)
+iterate_kit_add_test(iterate-kit-speaker-capability-test speaker_capability_test.c
+  LINK iterate-kit-capabilities)

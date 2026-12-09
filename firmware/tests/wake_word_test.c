@@ -1,6 +1,8 @@
 #include "iterate/kit/platforms/wake_word.h"
+#include "wake_word_bundle.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct iterate_kit_wake_word_model_image {
@@ -210,24 +212,105 @@ static void iterate_kit_wake_word_test_model_partition(void) {
 
 static void iterate_kit_wake_word_test_generated_model_partition(void) {
   const char test_suffix[] = "/tests/wake_word_test.c";
-  const char generated_suffix[] = "/targets/satellite1/build/srmodels/srmodels.bin";
+  const char *const generated_suffixes[] = {
+    "/targets/satellite1/build/srmodels/srmodels.bin",
+    "/targets/havpe/build/srmodels/srmodels.bin",
+  };
   const char *test_path = strstr(__FILE__, test_suffix);
   if (test_path == NULL) return; /* Relative compiler paths cannot locate a build artifact. */
-  char path[1024];
   const size_t prefix = (size_t)(test_path - __FILE__);
-  assert(prefix + sizeof(generated_suffix) <= sizeof(path));
+  for (size_t i = 0; i < sizeof(generated_suffixes) / sizeof(generated_suffixes[0]); ++i) {
+    char path[1024];
+    const size_t suffix_length = strlen(generated_suffixes[i]) + 1U;
+    assert(prefix + suffix_length <= sizeof(path));
+    memcpy(path, __FILE__, prefix);
+    memcpy(path + prefix, generated_suffixes[i], suffix_length);
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) continue; /* Host CI does not materialize target build outputs. */
+    assert(fseek(file, 0L, SEEK_END) == 0);
+    const long length = ftell(file);
+    assert(length > 0L);
+    rewind(file);
+    struct iterate_kit_wake_word_model_file image = {file, (size_t)length};
+    assert(iterate_kit_wake_word_model_partition_valid(
+        image.size, iterate_kit_wake_word_model_file_read, &image, "wn9_jarvis_tts"));
+    assert(fclose(file) == 0);
+  }
+}
+
+static void iterate_kit_wake_word_test_ikww_bundle(void) {
+  /* Standard IEEE CRC32 check vector: "123456789" -> 0xCBF43926 */
+  const uint8_t check_vec[] = "123456789";
+  assert(iterate_kit_ww_bundle_crc32(check_vec, 9U) == 0xCBF43926u);
+
+  /* Reject empty / truncated / wrong magic buffers. */
+  struct iterate_kit_ww_bundle_info info = {0};
+  uint8_t tiny[32] = {0};
+  assert(!iterate_kit_ww_bundle_validate(NULL, 0U, &info));
+  assert(!iterate_kit_ww_bundle_validate(tiny, 16U, &info));
+  assert(!iterate_kit_ww_bundle_validate(tiny, sizeof(tiny), &info));
+
+  /* Validate the real generated iterate-pack.ikww if present in the repo. */
+  const char test_suffix[] = "/firmware/tests/wake_word_test.c";
+  const char bundle_suffix[] = "/wakeword-lab/runs/iterate-pack.ikww";
+  const char *test_path = strstr(__FILE__, test_suffix);
+  if (test_path == NULL) return;
+  const size_t prefix = (size_t)(test_path - __FILE__);
+  char path[1024];
+  const size_t suffix_len = strlen(bundle_suffix) + 1U;
+  assert(prefix + suffix_len <= sizeof(path));
   memcpy(path, __FILE__, prefix);
-  memcpy(path + prefix, generated_suffix, sizeof(generated_suffix));
+  memcpy(path + prefix, bundle_suffix, suffix_len);
   FILE *file = fopen(path, "rb");
-  if (file == NULL) return; /* Host CI does not materialize target build outputs. */
+  if (file == NULL) return; /* Host CI without trained bundles skips this check. */
   assert(fseek(file, 0L, SEEK_END) == 0);
   const long length = ftell(file);
-  assert(length > 0L);
+  assert(length > ITERATE_KIT_WW_BUNDLE_HEADER_SIZE);
   rewind(file);
-  struct iterate_kit_wake_word_model_file image = {file, (size_t)length};
-  assert(iterate_kit_wake_word_model_partition_valid(
-      image.size, iterate_kit_wake_word_model_file_read, &image, "wn9_jarvis_tts"));
+  uint8_t *buf = malloc((size_t)length);
+  assert(buf != NULL);
+  assert(fread(buf, 1U, (size_t)length, file) == (size_t)length);
   assert(fclose(file) == 0);
+
+  /* Valid bundle parses all 4 wake words and their route contexts. */
+  assert(iterate_kit_ww_bundle_validate(buf, (size_t)length, &info));
+  assert(info.version == 1U);
+  assert(info.model_count >= 4U);
+  assert(info.total_bytes == (uint32_t)length);
+
+  struct iterate_kit_ww_bundle_entry entries[ITERATE_KIT_WW_BUNDLE_MAX_MODELS];
+  size_t count = 0U;
+  assert(iterate_kit_ww_bundle_parse(
+      buf, (size_t)length, entries, ITERATE_KIT_WW_BUNDLE_MAX_MODELS, &count));
+  assert(count >= 4U);
+  assert(strcmp(entries[0].name, "iterate") == 0);
+  assert(strcmp(entries[0].route_context, "/agents/main") == 0);
+  assert(entries[0].model.default_threshold > 0.0f && entries[0].model.default_threshold <= 1.0f);
+  assert(entries[0].model.default_window_frames >= 1U);
+  assert(entries[0].model.blocks[0].dilation == 1U);
+  assert(entries[0].model.stem_q != NULL);
+  assert(entries[0].model.head_q != NULL);
+  assert(strcmp(entries[1].name, "ok_iterate") == 0);
+  assert(strcmp(entries[1].route_context, "/agents/main") == 0);
+  assert(strcmp(entries[2].name, "jeeves") == 0);
+  assert(strcmp(entries[2].route_context, "/agents/butler") == 0);
+  assert(strcmp(entries[3].name, "ok_jeeves") == 0);
+  assert(strcmp(entries[3].route_context, "/agents/butler") == 0);
+
+  /* Truncation fails validation. */
+  assert(!iterate_kit_ww_bundle_validate(buf, (size_t)length - 1U, &info));
+
+  /* Single-bit flip in payload fails CRC32 validation. */
+  buf[length - 1] ^= 0x01U;
+  assert(!iterate_kit_ww_bundle_validate(buf, (size_t)length, &info));
+  buf[length - 1] ^= 0x01U;
+  assert(iterate_kit_ww_bundle_validate(buf, (size_t)length, &info));
+
+  /* Bad magic fails validation. */
+  buf[0] = 'X';
+  assert(!iterate_kit_ww_bundle_validate(buf, (size_t)length, &info));
+
+  free(buf);
 }
 
 int main(void) {
@@ -235,5 +318,6 @@ int main(void) {
   iterate_kit_wake_word_test_invalid();
   iterate_kit_wake_word_test_model_partition();
   iterate_kit_wake_word_test_generated_model_partition();
+  iterate_kit_wake_word_test_ikww_bundle();
   return 0;
 }

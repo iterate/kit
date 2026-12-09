@@ -78,8 +78,69 @@ const char *iterate_kit_platform_provisioning_status_name(
     case ITERATE_KIT_PLATFORM_PROVISIONING_OPEN_FAILED: return "open-failed";
     case ITERATE_KIT_PLATFORM_PROVISIONING_READ_FAILED: return "read-failed";
     case ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED: return "decode-failed";
+    case ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED: return "write-failed";
   }
   return "unknown";
+}
+
+struct iterate_kit_platform_provisioning_result
+iterate_kit_platform_write_provisioning(
+    const struct iterate_kit_configuration *configuration) {
+  static uint8_t image[IMAGE_CAPACITY];
+  struct iterate_kit_configuration check;
+  char temporary[1040];
+  FILE *file;
+  enum iterate_kit_configuration_error encode_error;
+  enum iterate_kit_configuration_error decode_error;
+  size_t written;
+
+  if (configuration == NULL) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_INVALID_ARGUMENT,
+        ITERATE_KIT_CONFIGURATION_INVALID_ARGUMENT, 0);
+  }
+  if (image_path == NULL || image_path[0] == '\0') {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_NO_PATH,
+        ITERATE_KIT_CONFIGURATION_INVALID_ARGUMENT, 0);
+  }
+  encode_error = iterate_kit_configuration_encode(
+      configuration, image, sizeof(image), NULL);
+  if (encode_error != ITERATE_KIT_CONFIGURATION_OK) {
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED, encode_error, 0);
+  }
+  decode_error = iterate_kit_configuration_decode(&check, image, sizeof(image));
+  memset(&check, 0, sizeof(check));
+  if (decode_error != ITERATE_KIT_CONFIGURATION_OK) {
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED, decode_error, 0);
+  }
+  if (snprintf(temporary, sizeof(temporary), "%s.new", image_path) >= (int)sizeof(temporary)) {
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
+        ITERATE_KIT_CONFIGURATION_OK, ENAMETOOLONG);
+  }
+  file = fopen(temporary, "wb");
+  if (file == NULL) {
+    const int err = errno;
+    memset(image, 0, sizeof(image));
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
+        ITERATE_KIT_CONFIGURATION_OK, (int32_t)err);
+  }
+  (void)chmod(temporary, 0600);
+  written = fwrite(image, 1U, sizeof(image), file);
+  memset(image, 0, sizeof(image));
+  if (fclose(file) != 0 || written != sizeof(image) || rename(temporary, image_path) != 0) {
+    return result(
+        ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
+        ITERATE_KIT_CONFIGURATION_OK, (int32_t)errno);
+  }
+  return result(ITERATE_KIT_PLATFORM_PROVISIONING_OK, ITERATE_KIT_CONFIGURATION_OK, 0);
 }
 
 /*

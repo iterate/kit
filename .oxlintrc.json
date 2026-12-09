@@ -17,6 +17,7 @@
   "ignorePatterns": [
     "src/components/ui/*.tsx",
     "src/routeTree.gen.ts",
+    "public/vendor/",
     "**/*.d.ts",
     "**/node_modules/",
     "**/dist/",

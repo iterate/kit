@@ -221,10 +221,13 @@ static const struct iterate_kit_i2s_codec_facts audio = {
   .dma_frames = 480, .dma_descriptors = 6,
   .playback_shape = {32, 2, 0, -1, 3},
   /* v1.0.3 DOUT1 carries AGC in slot 0 and AEC+IC+NS in slot 1.
-   * Use the noise-suppressed output with fixed gain and the calibrated speaker.
-   * Neither slot is a raw microphone plane. */
-  .capture_shape = {32, 2, 1, -1, 3},
-  .capture_gain = 32,
+   * Capture slot 1 as uplink and tap slot 0 (AGC) as diagnostic so we can
+   * compare both pipelines on the same audio via the debug HTTP server. */
+  .capture_shape = {32, 2, 1, 0, 3},
+  /* Measured via on-device duplex WAV capture: slot 1 (AEC+IC+NS) at gain=96
+   * delivers -20.0 dBFS speech RMS / 42.9 dB SNR / 0% clipping while holding
+   * residual echo at -43.5 dBFS RMS (23.5 dB below speech, zero self-echo). */
+  .capture_gain = 96,
   .amplifier_gpio = -1,
 };
 

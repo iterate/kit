@@ -25,6 +25,8 @@ export interface SetupInput {
   /** What the board is set up for, as the person knows it: a project's slug, or a mind's address. */
   target: { kind: "project" | "mind"; name: string };
   wifi: { ssid: string; password: string };
+  /** Up to 4 additional backup Wi-Fi networks (5 total with `wifi`). */
+  extraWifi?: Array<{ ssid: string; password: string }>;
   statusVoice: StatusVoice;
 }
 

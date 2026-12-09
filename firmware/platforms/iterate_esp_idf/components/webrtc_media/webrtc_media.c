@@ -18,6 +18,15 @@
 
 static const char *TAG = "kit-webrtc";
 
+/* Override espressif__esp_peer's broken weak media_lib_mutex_unlock(), which
+ * created a recursive mutex and locked with xSemaphoreTakeRecursive() but
+ * unlocked with non-recursive xSemaphoreGive(). */
+int media_lib_mutex_unlock(void *mutex) {
+  if (mutex == NULL) return -1;
+  (void)xSemaphoreGiveRecursive((QueueHandle_t)mutex);
+  return 0;
+}
+
 enum {
   WEBRTC_DEFAULT_SAMPLE_RATE = 16000,
   WEBRTC_DEFAULT_OPUS_BITRATE = 24000,
@@ -26,10 +35,13 @@ enum {
   /* 60 ms at 16 kHz mono 16-bit = 1920 bytes; 4096 gives comfortable headroom. */
   WEBRTC_DEC_OUT_BUF_SIZE = 4096,
   WEBRTC_TASK_STACK_SIZE = 28672,
-  WEBRTC_TASK_PRIORITY = 6,
-  WEBRTC_TASK_CORE = 0,
+  /* Above wake_word (5) and app loop (1), below I2S hardware (16/17) and Wi-Fi/lwIP (18/23). */
+  WEBRTC_TASK_PRIORITY = 8,
   WEBRTC_MAX_ICE_SERVERS = 8,
-  WEBRTC_TX_PCM_QUEUE_DEPTH = 12,
+  /* Keep TX queue shallow (160 ms) so queuedPcmMs reflects true uplink lag and
+   * bursts never trip the server's 120 ms INPUT_TRIM_HIGH ring trim. */
+  WEBRTC_TX_PCM_QUEUE_DEPTH = 8,
+  WEBRTC_TX_PCM_MAX_PER_TICK = 2,
   WEBRTC_TX_PCM_FRAME_BYTES = 640,
 };
 
@@ -252,9 +264,12 @@ static void webrtc_loop_task(void *arg) {
   int16_t pcm_buf[WEBRTC_TX_PCM_FRAME_BYTES / sizeof(int16_t)];
   while (atomic_load(&s->running)) {
     esp_peer_main_loop(s->peer);
+    int sent_this_tick = 0;
     if (s->tx_pcm_queue && s->opus_enc &&
         (iterate_kit_webrtc_state_t)atomic_load(&s->state) == ITERATE_KIT_WEBRTC_STATE_CONNECTED) {
-      while (xQueueReceive(s->tx_pcm_queue, pcm_buf, 0) == pdTRUE) {
+      while (sent_this_tick < WEBRTC_TX_PCM_MAX_PER_TICK &&
+             xQueueReceive(s->tx_pcm_queue, pcm_buf, 0) == pdTRUE) {
+        ++sent_this_tick;
         esp_audio_enc_in_frame_t in = {
             .buffer = (uint8_t *)pcm_buf,
             .len = WEBRTC_TX_PCM_FRAME_BYTES,
@@ -283,10 +298,12 @@ static void webrtc_loop_task(void *arg) {
         }
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
+    if (sent_this_tick == 0) {
+      vTaskDelay(1);
+    }
   }
   atomic_store(&s->task_done, true);
-  vTaskDelete(NULL);
+  vTaskDeleteWithCaps(NULL);
 }
 
 iterate_kit_webrtc_session_t *iterate_kit_webrtc_open(
@@ -306,8 +323,14 @@ iterate_kit_webrtc_session_t *iterate_kit_webrtc_open(
   atomic_init(&s->state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE);
 
   s->lock = xSemaphoreCreateMutex();
-  s->enc_out_buf = heap_caps_malloc(WEBRTC_ENC_OUT_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-  s->dec_out_buf = heap_caps_malloc(WEBRTC_DEC_OUT_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  s->enc_out_buf = heap_caps_malloc(WEBRTC_ENC_OUT_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s->enc_out_buf) {
+    s->enc_out_buf = heap_caps_malloc(WEBRTC_ENC_OUT_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  s->dec_out_buf = heap_caps_malloc(WEBRTC_DEC_OUT_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!s->dec_out_buf) {
+    s->dec_out_buf = heap_caps_malloc(WEBRTC_DEC_OUT_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
   if (config->direction != ITERATE_KIT_WEBRTC_DIR_RECV_ONLY) {
     s->tx_pcm_queue = xQueueCreateWithCaps(
         WEBRTC_TX_PCM_QUEUE_DEPTH, WEBRTC_TX_PCM_FRAME_BYTES, MALLOC_CAP_SPIRAM);
@@ -326,6 +349,7 @@ iterate_kit_webrtc_session_t *iterate_kit_webrtc_open(
         .bits_per_sample = ESP_AUDIO_BIT16,
         .bitrate = (int)bitrate,
         .frame_duration = ESP_OPUS_ENC_FRAME_DURATION_20_MS,
+        /* VOIP (SILK WB) encodes 16 kHz natively without CELT's 16->48 kHz resampler. */
         .application_mode = ESP_OPUS_ENC_APPLICATION_VOIP,
         .complexity = 0,
         .enable_fec = false,
@@ -371,11 +395,12 @@ iterate_kit_webrtc_session_t *iterate_kit_webrtc_open(
   }
 
   esp_peer_default_cfg_t default_cfg = {
-      .agent_recv_timeout = 200,
+      /* Keep select() timeout minimal on SEND_ONLY peers so Opus TX never stalls. */
+      .agent_recv_timeout = config->direction == ITERATE_KIT_WEBRTC_DIR_SEND_ONLY ? 1 : 5,
       .rtp_cfg = {
           .audio_recv_jitter = {
-              .cache_timeout = 100,
-              .resend_delay = 20,
+              .cache_timeout = 40,
+              .resend_delay = 15,
               .cache_size = 32 * 1024,
           },
           .send_pool_size = 32 * 1024,
@@ -442,14 +467,18 @@ iterate_kit_webrtc_session_t *iterate_kit_webrtc_open(
 
   atomic_store(&s->running, true);
   atomic_store(&s->task_done, false);
+  /* Pin SEND_ONLY (Opus encode) to Core 1 away from Wi-Fi/lwIP on Core 0,
+   * and RECV_ONLY (Opus decode) to Core 0 so full-duplex never contends on one core. */
+  const BaseType_t task_core =
+      config->direction == ITERATE_KIT_WEBRTC_DIR_SEND_ONLY ? 1 : 0;
   BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(
       webrtc_loop_task,
-      "kit-webrtc",
+      config->direction == ITERATE_KIT_WEBRTC_DIR_SEND_ONLY ? "kit-wrtc-tx" : "kit-wrtc-rx",
       WEBRTC_TASK_STACK_SIZE,
       s,
       WEBRTC_TASK_PRIORITY,
       &s->task,
-      WEBRTC_TASK_CORE,
+      task_core,
       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   if (ok != pdPASS) {
     atomic_store(&s->running, false);

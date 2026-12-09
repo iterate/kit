@@ -49,6 +49,10 @@ typedef void (*iterate_kit_call_remote_sdp_fn)(
     const char *sdp,
     bool is_sub_offer);
 
+typedef void (*iterate_kit_call_device_socket_fn)(
+    void *context,
+    const char *url);
+
 typedef void (*iterate_kit_call_failed_fn)(
     void *context,
     const char *reason);
@@ -57,6 +61,7 @@ struct iterate_kit_call_signal_callbacks {
   void *context;
   iterate_kit_call_joined_fn on_joined;
   iterate_kit_call_remote_sdp_fn on_remote_sdp;
+  iterate_kit_call_device_socket_fn on_device_socket;
   iterate_kit_call_failed_fn on_failed;
 };
 
@@ -73,6 +78,8 @@ struct iterate_kit_call_signal {
   struct iterate_kit_stream_subscription *subscription;
   struct capnweb_remote_capability media_facet;
   bool has_media_facet;
+  struct capnweb_remote_capability call_facet;
+  bool has_call_facet;
 
   enum iterate_kit_call_signal_state state;
   uint32_t epoch;
@@ -80,6 +87,8 @@ struct iterate_kit_call_signal {
   bool published;
   bool confirmed;
   bool invite_ai;
+  bool standby_only;
+  bool reuse_device_socket;
 
   char call_context[128];
   char page[ITERATE_KIT_CALL_PAGE_CAPACITY];
@@ -106,6 +115,8 @@ struct iterate_kit_call_signal {
   struct iterate_kit_call_signal_req req_pull;
   struct iterate_kit_call_signal_req req_renegotiate;
   struct iterate_kit_call_signal_req req_unpublish;
+  struct iterate_kit_call_signal_req req_call_facet;
+  struct iterate_kit_call_signal_req req_device_socket;
 };
 
 enum capnweb_status iterate_kit_call_signal_start(
@@ -133,7 +144,30 @@ enum capnweb_status iterate_kit_call_signal_renegotiate(
     struct iterate_kit_call_signal *cs,
     const char *sdp);
 
+enum capnweb_status iterate_kit_call_signal_start_reuse_socket(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    struct iterate_kit_stream_subscription *subscription,
+    const char *call_context,
+    const char *page,
+    const char *device,
+    bool invite_ai);
+
+enum capnweb_status iterate_kit_call_signal_prewarm(
+    struct iterate_kit_call_signal *cs,
+    const struct iterate_kit_call_signal_callbacks *callbacks,
+    struct capnweb_session *session,
+    struct iterate_kit_stream *call_stream,
+    const char *call_context,
+    const char *page,
+    const char *device);
+
 enum capnweb_status iterate_kit_call_signal_leave(
+    struct iterate_kit_call_signal *cs);
+
+enum capnweb_status iterate_kit_call_signal_leave_keep_socket(
     struct iterate_kit_call_signal *cs);
 
 void iterate_kit_call_signal_session_ended(struct iterate_kit_call_signal *cs);

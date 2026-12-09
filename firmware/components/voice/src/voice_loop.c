@@ -27,6 +27,8 @@
 
 #include "capnweb/capnweb.h"
 #include "iterate/kit/audio_codec.h"
+#include "iterate/kit/audio_player.h"
+#include "iterate/kit/platforms/audio_url_stream.h"
 #include "iterate/kit/retry_gate.h"
 #include "iterate/kit/platforms/reset_reason.h"
 #include "iterate/kit/capabilities/system_update.h"
@@ -36,7 +38,9 @@
 #include "iterate/kit/capabilities/health.h"
 #include "iterate/kit/capabilities/speaker.h"
 #include "iterate/kit/aec_capture_bridge.h"
+#include "iterate/kit/announcer.h"
 #include "iterate/kit/audio_processor.h"
+#include <prompts_generated.inc>
 
 /*
  * UTC as YYYY-MM-DD-HHMMSS, or false when the clock has not arrived.
@@ -55,12 +59,15 @@ static bool clock_slug(char *out, size_t capacity);
  */
 static uint32_t abandon_speaker_audio(void);
 static void end_local_activation(const char *reason, const char *status);
+static uint64_t now_ms(void *context);
+#include "iterate/kit/acoustic_rx.h"
 #include "iterate/kit/announcer.h"
 #include "iterate/kit/call_signal.h"
 #include "iterate/kit/configuration.h"
 #include "iterate/kit/itx_connection.h"
 #include "iterate/kit/microphone_flush.h"
 #include "iterate/kit/peer.h"
+#include "iterate/kit/provisioning_frame.h"
 #include "iterate/kit/platforms/provisioning.h"
 #include "iterate/kit/platforms/itx_transport.h"
 #include "iterate/kit/platforms/webrtc_media.h"
@@ -292,6 +299,15 @@ EXT_RAM_BSS_ATTR static struct {
   /** Synthesised for a board with no `capture_meta`; see the capture step. */
   uint32_t capture_sequence;
   struct iterate_kit_configuration configuration;
+  bool unprovisioned_mode;
+  bool provisioning_mode_explicit;
+  struct iterate_kit_acoustic_rx acoustic_rx;
+  struct iterate_kit_provisioning_assembler provisioning_assembler;
+  struct iterate_kit_configuration pending_configuration;
+  _Atomic bool acoustic_listening;
+  _Atomic bool acoustic_hearing;
+  _Atomic bool acoustic_receiving;
+  _Atomic bool provisioning_ready;
   struct iterate_kit_itx_connection connection;
   struct capnweb_pending_call pending_calls[PENDING_CALL_CAPACITY];
   struct capnweb_export exports[EXPORT_CAPACITY];
@@ -305,13 +321,32 @@ EXT_RAM_BSS_ATTR static struct {
   struct iterate_kit_peer peer;
   /* conversation.start()/end(): latched edges, taken with the board's poll. */
   struct iterate_kit_conversation_control conversation_control;
+  /* Unified speaker audio arbitrator (offline prompts, mind TTS, music, calls). */
+  struct iterate_kit_audio_player audio_player;
+  uint32_t audio_call_gen;
+  /* Inbound mind-to-device call ringing state (button press picks up). */
+  bool ringing_active;
+  uint64_t ringing_started_at_ms;
+  uint64_t ringing_expires_at_ms;
+  uint64_t ringing_next_prompt_at_ms;
+  bool ring_invite_ai;
+  char ring_context[ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY];
+  char ring_caller[ITERATE_KIT_CONVERSATION_CALLER_CAPACITY];
+  char ring_say[ITERATE_KIT_CONVERSATION_SAY_CAPACITY];
   struct iterate_kit_call_signal call_signal;
   iterate_kit_webrtc_session_t *webrtc_pub;
   iterate_kit_webrtc_session_t *webrtc_sub;
+  iterate_kit_pcm_ws_session_t *pcm_ws;
+  bool pcm_ws_standby;
+  bool pcm_ws_prewarm_in_flight;
+  char pcm_ws_context[ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY];
+  char pcm_ws_page[ITERATE_KIT_CALL_PAGE_CAPACITY];
   QueueHandle_t webrtc_rx_queue;
   QueueHandle_t webrtc_sdp_queue;
   atomic_int webrtc_pub_state;
   atomic_int webrtc_sub_state;
+  atomic_int pcm_ws_state;
+  atomic_bool pcm_ws_clear_requested;
   uint32_t webrtc_call_seq;
   bool webrtc_always_on;
   bool webrtc_invite_ai;
@@ -319,6 +354,12 @@ EXT_RAM_BSS_ATTR static struct {
   size_t webrtc_ice_count;
   /* The agent context (`/agents/main`), opened once per connection. */
   struct iterate_kit_stream device_stream;
+  /* Dynamic target call context streams (e.g. `/calls/...`, `/agents/meet/...`). */
+  struct iterate_kit_stream call_streams[2];
+  struct iterate_kit_stream *active_call_stream;
+  char active_call_stream_path[ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY];
+  char call_context[ITERATE_KIT_CONVERSATION_CONTEXT_CAPACITY];
+  char pending_say[ITERATE_KIT_CONVERSATION_SAY_CAPACITY];
   struct iterate_kit_stream_subscription subscriptions[4];
   /* Local answer epoch for the face timeline. */
   uint32_t answers_started;
@@ -434,10 +475,20 @@ EXT_RAM_BSS_ATTR static struct {
   } device;
   /* The current activation's `call-started` has gone out. */
   bool call_started_sent;
-  /* The latest call on this device's clock: press to acceptance and to its
+  /* The latest call on this device's clock: press to join, offer, acceptance and
    * first speaker audio, 0 until it happens. */
+  uint32_t press_to_join_ms;
+  uint32_t press_to_offer_ms;
   uint32_t press_to_accepted_ms;
   uint32_t press_to_first_audio_ms;
+  bool pending_pub_offer_valid;
+  char pending_pub_offer_mid[32];
+  char pending_pub_offer_sdp[ITERATE_KIT_CALL_SDP_CAPACITY];
+  bool prewarmed_pub_offer_valid;
+  char prewarmed_pub_offer_mid[32];
+  char prewarmed_pub_offer_sdp[ITERATE_KIT_CALL_SDP_CAPACITY];
+  bool webrtc_sub_used;
+  uint64_t prewarm_after_ms;
   struct {
     char activation[33];
     char stream_path[sizeof(stream_path)];
@@ -544,6 +595,8 @@ static void on_session_ended(void *context) {
    * the next press opens a fresh call instead of streaming into a dead one.
    * A press made before any session has no call under it yet, and waits.
    */
+  runtime.ringing_active = false;
+  runtime.view.ringing = false;
   if (runtime.activation_live) end_local_activation("session-lost", "call ended");
   /* The capability modules drop what the session lent them: a camera frame on
    * loan, a screen upload, the answer a screen owes a call that died with it. */
@@ -551,6 +604,16 @@ static void on_session_ended(void *context) {
   for (size_t index = 0U; index < 4U; ++index) {
     iterate_kit_stream_subscription_session_ended(&runtime.subscriptions[index]);
   }
+  if (runtime.pcm_ws != NULL) {
+    iterate_kit_pcm_ws_close(runtime.pcm_ws);
+    runtime.pcm_ws = NULL;
+  }
+  runtime.pcm_ws_standby = false;
+  runtime.pcm_ws_prewarm_in_flight = false;
+  runtime.pcm_ws_context[0] = '\0';
+  runtime.pcm_ws_page[0] = '\0';
+  atomic_store_explicit(&runtime.pcm_ws_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  atomic_store_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_release);
   if (runtime.webrtc_pub != NULL) {
     iterate_kit_webrtc_close(runtime.webrtc_pub);
     runtime.webrtc_pub = NULL;
@@ -561,8 +624,16 @@ static void on_session_ended(void *context) {
   }
   atomic_store_explicit(&runtime.webrtc_pub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
   atomic_store_explicit(&runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  runtime.prewarmed_pub_offer_valid = false;
+  runtime.webrtc_sub_used = false;
+  runtime.prewarm_after_ms = now_ms(NULL) + 1000U;
   iterate_kit_call_signal_session_ended(&runtime.call_signal);
   iterate_kit_stream_session_ended(&runtime.device_stream);
+  for (size_t index = 0U; index < 2U; ++index) {
+    iterate_kit_stream_session_ended(&runtime.call_streams[index]);
+  }
+  runtime.active_call_stream = NULL;
+  runtime.active_call_stream_path[0] = '\0';
   runtime.device.pending = false;
   runtime.device.ready = false;
 }
@@ -593,6 +664,7 @@ static void admit_speaker_frame(const uint8_t *pcm, size_t pcm_length) {
    * nothing.
    */
   board_phase(ITERATE_KIT_VOICE_PHASE_ARRIVED);
+  atomic_store_explicit(&runtime.answer_declared_done, false, memory_order_release);
   atomic_store_explicit(
       &runtime.speaker_answer_done_generation, UINT32_MAX, memory_order_release);
   /* Speaker state follows admitted audio. */
@@ -628,8 +700,16 @@ static void admit_speaker_frame(const uint8_t *pcm, size_t pcm_length) {
 }
 
 /* Assemble arbitrary wire chunks into fixed-size speaker queue frames. */
-static uint8_t speaker_partial[FRAME_BYTES];
+EXT_RAM_BSS_ATTR static uint8_t speaker_partial[FRAME_BYTES];
 static size_t speaker_partial_length;
+
+/* Flush any trailing partial frame (zero-padded to 20 ms) so the final syllable never clips. */
+static void flush_speaker_partial(void) {
+  if (speaker_partial_length == 0U) return;
+  memset(speaker_partial + speaker_partial_length, 0, FRAME_BYTES - speaker_partial_length);
+  admit_speaker_frame(speaker_partial, FRAME_BYTES);
+  speaker_partial_length = 0U;
+}
 
 static void on_speaker_pcm(
     void *context,
@@ -754,7 +834,7 @@ static bool playback_apply_reprime(
 
 /* The frame in flight between the queue and the codec. File-scope so the
  * write callback sees the generation the read callback received it with. */
-static struct speaker_frame playout_item;
+EXT_RAM_BSS_ATTR static struct speaker_frame playout_item;
 
 static uint32_t playout_ring_queued_bytes(void *context) {
   (void)context;
@@ -1166,8 +1246,11 @@ static void begin_activation(uint64_t now) {
   /* The press itself is one append, `press_if_ready`, as soon as the device's
    * relay context is bound: capture runs from here either way. */
   runtime.call_started_sent = false;
+  runtime.press_to_join_ms = 0U;
+  runtime.press_to_offer_ms = 0U;
   runtime.press_to_accepted_ms = 0U;
   runtime.press_to_first_audio_ms = 0U;
+  runtime.pending_pub_offer_valid = false;
   runtime.first_mic_append_at_ms = 0U;
   runtime.opening_started_at_ms = now;
   runtime.opening_outcome = OPENING_WAITING;
@@ -1179,14 +1262,20 @@ static void emit_call_telemetry(const char *reason) {
   if (!runtime.activation_live || !runtime.call_started_sent) return;
   if (runtime.device_stream.state != ITERATE_KIT_STREAM_READY) return;
   iterate_kit_webrtc_stats_t pub_stats, sub_stats;
-  iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
-  iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  if (runtime.pcm_ws != NULL) {
+    iterate_kit_pcm_ws_stats(runtime.pcm_ws, &pub_stats);
+    sub_stats = pub_stats;
+  } else {
+    iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
+    iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  }
   char payload[640];
   int n = snprintf(
       payload,
       sizeof(payload),
       "[{\"type\":\"device/telemetry\",\"payload\":{"
       "\"device\":\"%s\",\"reason\":\"%s\","
+      "\"pressToJoinMs\":%" PRIu32 ",\"pressToOfferMs\":%" PRIu32 ","
       "\"pressToAcceptedMs\":%" PRIu32 ",\"pressToFirstAudioMs\":%" PRIu32 ","
       "\"bootToWsMs\":%" PRIu32 ",\"bootToReadyMs\":%" PRIu32 ","
       "\"opusTxFrames\":%" PRIu32 ",\"opusRxFrames\":%" PRIu32 ","
@@ -1195,6 +1284,8 @@ static void emit_call_telemetry(const char *reason) {
       "\"resetReason\":\"%s\",\"lastError\":\"%s\"}}]",
       runtime.facts && runtime.facts->device_name ? runtime.facts->device_name : "unknown",
       reason ? reason : "ended",
+      runtime.press_to_join_ms,
+      runtime.press_to_offer_ms,
       runtime.press_to_accepted_ms,
       runtime.press_to_first_audio_ms,
       runtime.boot_to_ws_ms,
@@ -1212,8 +1303,36 @@ static void emit_call_telemetry(const char *reason) {
   }
 }
 
-/* Fence the call's callbacks at once; the device's subscription stays for the next call. */
+EXT_RAM_BSS_ATTR static int16_t webrtc_rx_partial[FRAME_SAMPLES];
+static size_t webrtc_rx_partial_count;
+
+/* Fence the call's callbacks at once; keep warm standby PCM WS alive on home context. */
 static void fence_activation(void) {
+  const char *home_ctx = "/agents/main";
+  const bool keep_standby =
+      runtime.pcm_ws != NULL &&
+      !runtime.pcm_ws_standby &&
+      (iterate_kit_webrtc_state_t)atomic_load_explicit(&runtime.pcm_ws_state, memory_order_acquire) ==
+          ITERATE_KIT_WEBRTC_STATE_CONNECTED &&
+      strcmp(runtime.pcm_ws_context, home_ctx) == 0 &&
+      runtime.active_call_stream == &runtime.device_stream;
+  if (keep_standby) {
+    iterate_kit_pcm_ws_flush_tx(runtime.pcm_ws);
+    (void)iterate_kit_pcm_ws_send_control(runtime.pcm_ws, "{\"type\":\"stop\"}");
+    runtime.pcm_ws_standby = true;
+    atomic_store_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_release);
+  } else {
+    if (runtime.pcm_ws != NULL) {
+      iterate_kit_pcm_ws_close(runtime.pcm_ws);
+      runtime.pcm_ws = NULL;
+    }
+    runtime.pcm_ws_standby = false;
+    runtime.pcm_ws_prewarm_in_flight = false;
+    runtime.pcm_ws_context[0] = '\0';
+    runtime.pcm_ws_page[0] = '\0';
+    atomic_store_explicit(&runtime.pcm_ws_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+    atomic_store_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_release);
+  }
   if (runtime.webrtc_pub != NULL) {
     iterate_kit_webrtc_close(runtime.webrtc_pub);
     runtime.webrtc_pub = NULL;
@@ -1224,8 +1343,27 @@ static void fence_activation(void) {
   }
   atomic_store_explicit(&runtime.webrtc_pub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
   atomic_store_explicit(&runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
-  (void)iterate_kit_call_signal_leave(&runtime.call_signal);
+  runtime.prewarmed_pub_offer_valid = false;
+  runtime.webrtc_sub_used = false;
+  runtime.prewarm_after_ms = now_ms(NULL) + 1000U;
+  if (keep_standby) {
+    (void)iterate_kit_call_signal_leave_keep_socket(&runtime.call_signal);
+  } else {
+    (void)iterate_kit_call_signal_leave(&runtime.call_signal);
+  }
+  if (runtime.active_call_stream != NULL &&
+      runtime.active_call_stream != &runtime.device_stream) {
+    (void)iterate_kit_stream_close(runtime.active_call_stream);
+  }
+  runtime.active_call_stream = NULL;
+  runtime.active_call_stream_path[0] = '\0';
   runtime.call_started_sent = false;
+  if (runtime.webrtc_rx_queue != NULL) {
+    xQueueReset(runtime.webrtc_rx_queue);
+  }
+  webrtc_rx_partial_count = 0U;
+  (void)iterate_kit_audio_player_finish(&runtime.audio_player, runtime.audio_call_gen);
+  runtime.audio_call_gen = 0U;
 }
 
 /*
@@ -1234,6 +1372,7 @@ static void fence_activation(void) {
  */
 static void close_activation_locally(const char *status) {
   fence_activation();
+  runtime.playout.clock.prefill_bytes_override = 0U;
   runtime.activation[0] = '\0';
   runtime.activation_live = false;
   atomic_store_explicit(&runtime.speaker_peak, 0U, memory_order_relaxed);
@@ -1275,49 +1414,85 @@ static void on_webrtc_sub_state_cb(void *context, iterate_kit_webrtc_state_t sta
   atomic_store_explicit(&runtime.webrtc_sub_state, (int)state, memory_order_release);
 }
 
-static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_tx_scratch;
+static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_pub_scratch;
+static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_sub_scratch;
 static EXT_RAM_BSS_ATTR struct webrtc_local_sdp_msg webrtc_sdp_rx_scratch;
+/* webrtc_rx_partial / webrtc_rx_partial_count declared above fence_activation. */
 
 static void on_webrtc_local_sdp_cb(
     void *context, const char *sdp, const char *audio_mid, bool is_offer) {
   (void)context;
   if (!runtime.webrtc_sdp_queue || !sdp || !audio_mid) return;
-  webrtc_sdp_tx_scratch.is_offer = is_offer;
-  snprintf(webrtc_sdp_tx_scratch.mid, sizeof(webrtc_sdp_tx_scratch.mid), "%s", audio_mid);
-  snprintf(webrtc_sdp_tx_scratch.sdp, sizeof(webrtc_sdp_tx_scratch.sdp), "%s", sdp);
-  (void)xQueueSend(runtime.webrtc_sdp_queue, &webrtc_sdp_tx_scratch, 0);
+  /* Pub (offer) and sub (answer) run on separate tasks; never share one scratch buffer. */
+  struct webrtc_local_sdp_msg *msg = is_offer ? &webrtc_sdp_pub_scratch : &webrtc_sdp_sub_scratch;
+  msg->is_offer = is_offer;
+  snprintf(msg->mid, sizeof(msg->mid), "%s", audio_mid);
+  snprintf(msg->sdp, sizeof(msg->sdp), "%s", sdp);
+  (void)xQueueSend(runtime.webrtc_sdp_queue, msg, 0);
+}
+
+struct pcm_rx_frame {
+  int16_t samples[FRAME_SAMPLES];
+  uint16_t sample_count;
+  uint8_t flags;
+};
+
+static void on_pcm_ws_remote_pcm_framed_cb(
+    void *context, const int16_t *samples, size_t sample_count, uint8_t flags) {
+  (void)context;
+  if (!runtime.webrtc_rx_queue) return;
+  if ((flags & ITERATE_KIT_PCM_WS_FLAG_CLEAR_BEFORE) != 0U) {
+    webrtc_rx_partial_count = 0U;
+    xQueueReset(runtime.webrtc_rx_queue);
+  }
+  if (!samples || sample_count == 0U) {
+    if (flags != 0U) {
+      struct pcm_rx_frame ctrl = {0};
+      if ((flags & ITERATE_KIT_PCM_WS_FLAG_LAST_FRAME) != 0U &&
+          webrtc_rx_partial_count > 0U) {
+        memcpy(ctrl.samples, webrtc_rx_partial, webrtc_rx_partial_count * sizeof(int16_t));
+        ctrl.sample_count = (uint16_t)webrtc_rx_partial_count;
+        webrtc_rx_partial_count = 0U;
+      }
+      ctrl.flags = flags;
+      (void)xQueueSend(runtime.webrtc_rx_queue, &ctrl, 0);
+    }
+    return;
+  }
+  uint8_t pending_clear = (uint8_t)(flags & ITERATE_KIT_PCM_WS_FLAG_CLEAR_BEFORE);
+  const uint8_t last_flag = (uint8_t)(flags & ITERATE_KIT_PCM_WS_FLAG_LAST_FRAME);
+  size_t offset = 0U;
+  while (offset < sample_count) {
+    const size_t need = FRAME_SAMPLES - webrtc_rx_partial_count;
+    const size_t avail = sample_count - offset;
+    const size_t take = avail < need ? avail : need;
+    memcpy(&webrtc_rx_partial[webrtc_rx_partial_count], &samples[offset], take * sizeof(int16_t));
+    webrtc_rx_partial_count += take;
+    offset += take;
+    const bool at_end = (offset == sample_count);
+    if (webrtc_rx_partial_count == FRAME_SAMPLES || (at_end && last_flag != 0U)) {
+      struct pcm_rx_frame out = {0};
+      memcpy(out.samples, webrtc_rx_partial, webrtc_rx_partial_count * sizeof(int16_t));
+      out.sample_count = (uint16_t)webrtc_rx_partial_count;
+      out.flags = (uint8_t)(pending_clear | (at_end ? last_flag : 0U));
+      pending_clear = 0U;
+      webrtc_rx_partial_count = 0U;
+      (void)xQueueSend(runtime.webrtc_rx_queue, &out, 0);
+    }
+  }
 }
 
 static void on_webrtc_remote_pcm_cb(
     void *context, const int16_t *samples, size_t sample_count) {
-  (void)context;
-  if (!runtime.webrtc_rx_queue || !samples) return;
-  size_t offset = 0U;
-  while (offset + FRAME_SAMPLES <= sample_count) {
-    (void)xQueueSend(runtime.webrtc_rx_queue, &samples[offset], 0);
-    offset += FRAME_SAMPLES;
-  }
+  on_pcm_ws_remote_pcm_framed_cb(context, samples, sample_count, 0U);
 }
 
-static void on_call_joined_cb(
-    void *context,
-    const struct iterate_kit_call_ice_server *ice_servers,
-    size_t ice_server_count) {
-  (void)context;
-  iterate_kit_webrtc_ice_server_t mapped[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
-  if (ice_server_count > ITERATE_KIT_CALL_MAX_ICE_SERVERS) {
-    ice_server_count = ITERATE_KIT_CALL_MAX_ICE_SERVERS;
-  }
-  runtime.webrtc_ice_count = ice_server_count;
-  for (size_t i = 0U; i < ice_server_count; ++i) {
-    runtime.webrtc_ice[i] = ice_servers[i];
-    mapped[i].url = runtime.webrtc_ice[i].url;
-    mapped[i].username = runtime.webrtc_ice[i].username[0] ? runtime.webrtc_ice[i].username : NULL;
-    mapped[i].credential = runtime.webrtc_ice[i].credential[0] ? runtime.webrtc_ice[i].credential : NULL;
-  }
+static void open_webrtc_pub_fast(void) {
+  /* Cloudflare Realtime SFU is public-IP ICE-Lite: direct host UDP candidates
+   * connect without waiting 1.5-2.5s for TURN allocation during gathering. */
   const iterate_kit_webrtc_config_t cfg = {
-    .ice_servers = ice_server_count ? mapped : NULL,
-    .ice_server_count = ice_server_count,
+    .ice_servers = NULL,
+    .ice_server_count = 0U,
     .sample_rate_hz = 16000U,
     .opus_bitrate = 24000U,
     .direction = ITERATE_KIT_WEBRTC_DIR_SEND_ONLY,
@@ -1329,17 +1504,117 @@ static void on_call_joined_cb(
     .on_local_sdp = on_webrtc_local_sdp_cb,
     .on_remote_pcm = NULL,
   };
+  if (runtime.pcm_ws != NULL) {
+    iterate_kit_pcm_ws_close(runtime.pcm_ws);
+    runtime.pcm_ws = NULL;
+  }
+  runtime.pcm_ws_standby = false;
+  runtime.pcm_ws_prewarm_in_flight = false;
+  runtime.pcm_ws_context[0] = '\0';
+  runtime.pcm_ws_page[0] = '\0';
+  atomic_store_explicit(&runtime.pcm_ws_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  atomic_store_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_release);
   if (runtime.webrtc_pub != NULL) {
     iterate_kit_webrtc_close(runtime.webrtc_pub);
     runtime.webrtc_pub = NULL;
   }
+  runtime.prewarmed_pub_offer_valid = false;
   runtime.webrtc_pub = iterate_kit_webrtc_open(&cfg, &cbs);
   if (runtime.webrtc_pub == NULL) {
     ESP_LOGE(tag, "webrtc pub open failed");
-    end_local_activation("webrtc-open-failed", "webrtc open failed");
+    if (runtime.activation_live) {
+      end_local_activation("webrtc-open-failed", "webrtc open failed");
+    }
     return;
   }
-  ESP_LOGI(tag, "webrtc pub session opened (%u ICE servers)", (unsigned)ice_server_count);
+  ESP_LOGI(tag, "webrtc pub session opened (fast ICE-Lite host path)");
+}
+
+static void open_webrtc_sub_fast(void) {
+  const iterate_kit_webrtc_config_t cfg = {
+    .ice_servers = NULL,
+    .ice_server_count = 0U,
+    .sample_rate_hz = 16000U,
+    .opus_bitrate = 24000U,
+    .direction = ITERATE_KIT_WEBRTC_DIR_RECV_ONLY,
+    .force_relay = false,
+  };
+  const iterate_kit_webrtc_callbacks_t cbs = {
+    .context = NULL,
+    .on_state = on_webrtc_sub_state_cb,
+    .on_local_sdp = on_webrtc_local_sdp_cb,
+    .on_remote_pcm = on_webrtc_remote_pcm_cb,
+  };
+  if (runtime.webrtc_sub != NULL) {
+    iterate_kit_webrtc_close(runtime.webrtc_sub);
+    runtime.webrtc_sub = NULL;
+    atomic_store_explicit(
+        &runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  }
+  runtime.webrtc_sub_used = false;
+  runtime.webrtc_sub = iterate_kit_webrtc_open(&cfg, &cbs);
+  if (runtime.webrtc_sub == NULL) {
+    ESP_LOGE(tag, "webrtc sub open failed");
+    return;
+  }
+  ESP_LOGI(tag, "webrtc sub session opened (fast ICE-Lite host path)");
+}
+
+static void on_pcm_ws_state_cb(void *context, iterate_kit_webrtc_state_t state) {
+  (void)context;
+  atomic_store_explicit(&runtime.pcm_ws_state, (int)state, memory_order_release);
+}
+
+static void on_pcm_ws_clear_cb(void *context) {
+  (void)context;
+  atomic_store_explicit(&runtime.pcm_ws_clear_requested, true, memory_order_release);
+}
+
+static void on_call_device_socket_cb(void *context, const char *url) {
+  (void)context;
+  runtime.pcm_ws_prewarm_in_flight = false;
+  if (!url || url[0] == '\0') return;
+  if (runtime.press_to_offer_ms == 0U && runtime.activation_started_at_ms != 0U) {
+    runtime.press_to_offer_ms = (uint32_t)iterate_kit_voice_elapsed_ms(
+        now_ms(NULL), runtime.activation_started_at_ms);
+  }
+  if (runtime.pcm_ws != NULL) {
+    iterate_kit_pcm_ws_close(runtime.pcm_ws);
+    runtime.pcm_ws = NULL;
+  }
+  atomic_store_explicit(&runtime.pcm_ws_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  atomic_store_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_release);
+  runtime.pcm_ws_standby = runtime.call_signal.standby_only;
+  snprintf(runtime.pcm_ws_context, sizeof(runtime.pcm_ws_context), "%s", runtime.call_signal.call_context);
+  snprintf(runtime.pcm_ws_page, sizeof(runtime.pcm_ws_page), "%s", runtime.call_signal.page);
+  const iterate_kit_pcm_ws_callbacks_t cbs = {
+    .context = NULL,
+    .on_state = on_pcm_ws_state_cb,
+    .on_remote_pcm = on_webrtc_remote_pcm_cb,
+    .on_remote_pcm_framed = on_pcm_ws_remote_pcm_framed_cb,
+    .on_clear = on_pcm_ws_clear_cb,
+  };
+  runtime.pcm_ws = iterate_kit_pcm_ws_open(url, &cbs);
+  if (runtime.pcm_ws == NULL && runtime.activation_live) {
+    end_local_activation("media-failed", "PCM audio socket open failed");
+  }
+}
+
+static void on_call_joined_cb(
+    void *context,
+    const struct iterate_kit_call_ice_server *ice_servers,
+    size_t ice_server_count) {
+  (void)context;
+  if (ice_server_count > ITERATE_KIT_CALL_MAX_ICE_SERVERS) {
+    ice_server_count = ITERATE_KIT_CALL_MAX_ICE_SERVERS;
+  }
+  runtime.webrtc_ice_count = ice_server_count;
+  for (size_t i = 0U; i < ice_server_count; ++i) {
+    runtime.webrtc_ice[i] = ice_servers[i];
+  }
+  if (runtime.webrtc_pub == NULL) {
+    open_webrtc_pub_fast();
+  }
 }
 
 static void on_call_remote_sdp_cb(void *context, const char *sdp, bool is_sub_offer) {
@@ -1352,33 +1627,19 @@ static void on_call_remote_sdp_cb(void *context, const char *sdp, bool is_sub_of
     }
     return;
   }
+  if (runtime.webrtc_sub != NULL && runtime.webrtc_sub_used) {
+    iterate_kit_webrtc_close(runtime.webrtc_sub);
+    runtime.webrtc_sub = NULL;
+    atomic_store_explicit(
+        &runtime.webrtc_sub_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+  }
   if (runtime.webrtc_sub == NULL) {
-    iterate_kit_webrtc_ice_server_t mapped[ITERATE_KIT_CALL_MAX_ICE_SERVERS];
-    for (size_t i = 0U; i < runtime.webrtc_ice_count; ++i) {
-      mapped[i].url = runtime.webrtc_ice[i].url;
-      mapped[i].username = runtime.webrtc_ice[i].username[0] ? runtime.webrtc_ice[i].username : NULL;
-      mapped[i].credential = runtime.webrtc_ice[i].credential[0] ? runtime.webrtc_ice[i].credential : NULL;
-    }
-    const iterate_kit_webrtc_config_t cfg = {
-      .ice_servers = runtime.webrtc_ice_count ? mapped : NULL,
-      .ice_server_count = runtime.webrtc_ice_count,
-      .sample_rate_hz = 16000U,
-      .opus_bitrate = 24000U,
-      .direction = ITERATE_KIT_WEBRTC_DIR_RECV_ONLY,
-      .force_relay = false,
-    };
-    const iterate_kit_webrtc_callbacks_t cbs = {
-      .context = NULL,
-      .on_state = on_webrtc_sub_state_cb,
-      .on_local_sdp = on_webrtc_local_sdp_cb,
-      .on_remote_pcm = on_webrtc_remote_pcm_cb,
-    };
-    runtime.webrtc_sub = iterate_kit_webrtc_open(&cfg, &cbs);
+    open_webrtc_sub_fast();
     if (runtime.webrtc_sub == NULL) {
-      ESP_LOGE(tag, "webrtc sub open failed");
       return;
     }
   }
+  runtime.webrtc_sub_used = true;
   if (!iterate_kit_webrtc_set_remote_sdp(runtime.webrtc_sub, sdp)) {
     ESP_LOGE(tag, "webrtc sub set_remote_sdp failed");
   }
@@ -1386,6 +1647,12 @@ static void on_call_remote_sdp_cb(void *context, const char *sdp, bool is_sub_of
 
 static void on_call_failed_cb(void *context, const char *reason) {
   (void)context;
+  runtime.pcm_ws_prewarm_in_flight = false;
+  if (!runtime.activation_live) {
+    ESP_LOGW(tag, "standby PCM WS prewarm failed: %s (will retry)", reason ? reason : "unknown");
+    runtime.prewarm_after_ms = now_ms(NULL) + 5000U;
+    return;
+  }
   ESP_LOGE(tag, "call signaling failed: %s", reason ? reason : "unknown");
   end_local_activation("call-signal-failed", reason ? reason : "call failed");
 }
@@ -1432,12 +1699,102 @@ static void start_device_provisioning(void) {
   runtime.device.ready = true;
 }
 
+static const char *target_call_context(void) {
+  return runtime.call_context[0] != '\0' ? runtime.call_context : "/agents/main";
+}
+
+static struct iterate_kit_stream *current_call_stream(void) {
+  const char *ctx = target_call_context();
+  if (strcmp(ctx, "/agents/main") == 0) {
+    return &runtime.device_stream;
+  }
+  return runtime.active_call_stream;
+}
+
+static void bind_call_stream_if_ready(void) {
+  if (!runtime.activation_live || runtime.call_started_sent) return;
+  const char *ctx = target_call_context();
+  if (strcmp(ctx, "/agents/main") == 0) {
+    runtime.active_call_stream = &runtime.device_stream;
+    snprintf(runtime.active_call_stream_path, sizeof(runtime.active_call_stream_path), "%s", ctx);
+    return;
+  }
+  if (runtime.active_call_stream != NULL &&
+      runtime.active_call_stream != &runtime.device_stream) {
+    if (strcmp(runtime.active_call_stream_path, ctx) == 0) {
+      if (runtime.active_call_stream->state == ITERATE_KIT_STREAM_FAILED) {
+        ESP_LOGE(tag, "call stream %s get failed: %d", ctx, runtime.active_call_stream->status);
+        (void)iterate_kit_stream_close(runtime.active_call_stream);
+        runtime.active_call_stream = NULL;
+        runtime.active_call_stream_path[0] = '\0';
+        end_local_activation("call-stream-failed", "call stream failed");
+      }
+      return;
+    }
+    (void)iterate_kit_stream_close(runtime.active_call_stream);
+    runtime.active_call_stream = NULL;
+    runtime.active_call_stream_path[0] = '\0';
+  }
+  struct iterate_kit_stream *slot = NULL;
+  for (size_t i = 0U; i < 2U; ++i) {
+    if (iterate_kit_stream_reclaimable(&runtime.call_streams[i])) {
+      slot = &runtime.call_streams[i];
+      break;
+    }
+  }
+  if (slot == NULL) return;
+  if (iterate_kit_stream_get(
+          slot,
+          &runtime.connection.session,
+          runtime.connection.mount.project_capability,
+          ctx) != CAPNWEB_OK) {
+    ESP_LOGE(tag, "call stream %s open failed", ctx);
+    end_local_activation("call-stream-open-failed", "call stream failed");
+    return;
+  }
+  runtime.active_call_stream = slot;
+  snprintf(runtime.active_call_stream_path, sizeof(runtime.active_call_stream_path), "%s", ctx);
+}
+
+static void append_voice_say(struct iterate_kit_stream *stream, const char *text) {
+  if (!stream || stream->state != ITERATE_KIT_STREAM_READY || !text || !*text) return;
+  char payload[ITERATE_KIT_CONVERSATION_SAY_CAPACITY * 2 + 64];
+  size_t w = (size_t)snprintf(
+      payload, sizeof(payload), "[{\"type\":\"voice/say\",\"payload\":{\"text\":\"");
+  for (const char *p = text; *p && w + 16U < sizeof(payload); ++p) {
+    unsigned char ch = (unsigned char)*p;
+    if (ch == '"' || ch == '\\') {
+      payload[w++] = '\\';
+      payload[w++] = (char)ch;
+    } else if (ch == '\n') {
+      payload[w++] = '\\';
+      payload[w++] = 'n';
+    } else if (ch == '\r') {
+      payload[w++] = '\\';
+      payload[w++] = 'r';
+    } else if (ch == '\t') {
+      payload[w++] = '\\';
+      payload[w++] = 't';
+    } else if (ch >= 0x20U) {
+      payload[w++] = (char)ch;
+    }
+  }
+  int tail = snprintf(payload + w, sizeof(payload) - w, "\"}}]");
+  if (tail > 0 && w + (size_t)tail < sizeof(payload)) {
+    (void)iterate_kit_stream_append(stream, payload, w + (size_t)tail);
+  }
+}
+
 /*
- * THE PRESS, once `/agents/main` is open: join CallDurableObject with a single
- * bidirectional WebRTC SFU session and publish the microphone.
+ * THE PRESS, once the target call context stream is open: join CallFacet +
+ * MediaFacet with WebRTC SFU and publish the microphone.
  */
 static void press_if_ready(void) {
-  if (!runtime.activation_live || runtime.call_started_sent || !device_bound()) return;
+  if (!runtime.activation_live || runtime.call_started_sent) return;
+  const char *ctx = target_call_context();
+  struct iterate_kit_stream *call_stream = current_call_stream();
+  if (call_stream == NULL || call_stream->state != ITERATE_KIT_STREAM_READY) return;
+  if (call_stream == &runtime.device_stream && !device_bound()) return;
   struct iterate_kit_stream_subscription *subscription = NULL;
   for (size_t slot = 0U; slot < 4U; ++slot) {
     if (iterate_kit_stream_subscription_reclaimable(&runtime.subscriptions[slot])) {
@@ -1447,27 +1804,41 @@ static void press_if_ready(void) {
   }
   if (subscription == NULL) return;
   char page[ITERATE_KIT_CALL_PAGE_CAPACITY];
-  ++runtime.webrtc_call_seq;
-  snprintf(page, sizeof(page), "kit-%s-%" PRIu32, client_name, runtime.webrtc_call_seq);
+  const bool can_reuse_standby =
+      runtime.pcm_ws != NULL &&
+      runtime.pcm_ws_standby &&
+      (iterate_kit_webrtc_state_t)atomic_load_explicit(&runtime.pcm_ws_state, memory_order_acquire) ==
+          ITERATE_KIT_WEBRTC_STATE_CONNECTED &&
+      strcmp(runtime.pcm_ws_context, ctx) == 0 &&
+      runtime.pcm_ws_page[0] != '\0';
+  if (can_reuse_standby) {
+    snprintf(page, sizeof(page), "%s", runtime.pcm_ws_page);
+    runtime.pcm_ws_standby = false;
+    (void)iterate_kit_pcm_ws_send_control(runtime.pcm_ws, "{\"type\":\"start\"}");
+  } else {
+    ++runtime.webrtc_call_seq;
+    snprintf(page, sizeof(page), "kit-%s-%" PRIu32, client_name, runtime.webrtc_call_seq);
+  }
   const struct iterate_kit_call_signal_callbacks cbs = {
     .context = NULL,
     .on_joined = on_call_joined_cb,
     .on_remote_sdp = on_call_remote_sdp_cb,
+    .on_device_socket = on_call_device_socket_cb,
     .on_failed = on_call_failed_cb,
   };
-  if (iterate_kit_call_signal_start(
-          &runtime.call_signal,
-          &cbs,
-          &runtime.connection.session,
-          &runtime.device_stream,
-          subscription,
-          "/agents/main",
-          page,
-          client_name,
-          runtime.webrtc_invite_ai) != CAPNWEB_OK) {
+  const enum capnweb_status st = can_reuse_standby
+      ? iterate_kit_call_signal_start_reuse_socket(
+            &runtime.call_signal, &cbs, &runtime.connection.session,
+            call_stream, subscription, ctx, page, client_name, runtime.webrtc_invite_ai)
+      : iterate_kit_call_signal_start(
+            &runtime.call_signal, &cbs, &runtime.connection.session,
+            call_stream, subscription, ctx, page, client_name, runtime.webrtc_invite_ai);
+  if (st != CAPNWEB_OK) {
     end_local_activation("opening-failed", "call join failed");
     return;
   }
+  /* Low-jitter direct binary PCM WebSocket: 60 ms prefill (3 frames) instead of 200 ms. */
+  runtime.playout.clock.prefill_bytes_override = 3U * FRAME_BYTES;
   runtime.call_started_sent = true;
 }
 
@@ -1574,14 +1945,24 @@ static enum iterate_kit_status bridge_copy_egress(
   return ITERATE_KIT_OK;
 }
 
+/* Optional unfiltered diagnostic mic tap (e.g. XMOS Slot 0 AGC without NS).
+ * Overridden by i2s_codec.c on ESP32 boards; returns 0 on host/other boards. */
+__attribute__((weak)) size_t iterate_kit_i2s_codec_copy_raw_mic(
+    int16_t *out, size_t max_samples) {
+  (void)out;
+  (void)max_samples;
+  return 0U;
+}
+
 /** One pass of the microphone. See the note on the playback step. */
 void iterate_kit_voice_loop_capture_step(void) {
   /*
    * The codec's own grain, whatever it is. Sized for the largest a board
    * declares; `facts->capture_chunk_samples` is how many of it are asked for.
    */
-  static int16_t near_chunk[FRAME_SAMPLES];
-  static int16_t reference_chunk[FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t near_chunk[FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t reference_chunk[FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t acoustic_raw_chunk[FRAME_SAMPLES];
   struct iterate_kit_voice_capture_meta meta;
   size_t sample_count = 0U;
   runtime.capture_generation_inflight = atomic_load_explicit(
@@ -1606,6 +1987,107 @@ void iterate_kit_voice_loop_capture_step(void) {
   if (read_status != ITERATE_KIT_OK || sample_count != chunk_samples) {
     ++runtime.mic_process_failures;
     DELAY_MS(1);
+    return;
+  }
+  if (atomic_load_explicit(&runtime.acoustic_listening, memory_order_acquire)) {
+    uint8_t acoustic_frame[ITERATE_KIT_ACOUSTIC_RX_FRAME_BYTES];
+    const bool prev_hearing = runtime.acoustic_rx.hearing_signal;
+    const bool using_raw =
+        iterate_kit_i2s_codec_copy_raw_mic(acoustic_raw_chunk, sample_count) == sample_count;
+    const int16_t *acoustic_src = using_raw ? acoustic_raw_chunk : near_chunk;
+    const bool decoded = iterate_kit_acoustic_rx_feed_pcm16(
+        &runtime.acoustic_rx,
+        acoustic_src,
+        sample_count,
+        acoustic_frame);
+    const bool now_hearing = runtime.acoustic_rx.hearing_signal;
+    if (now_hearing != prev_hearing) {
+      atomic_store_explicit(&runtime.acoustic_hearing, now_hearing, memory_order_release);
+      ESP_LOGI(
+          tag,
+          "[PROV-RX] %s peak=%u tonal=%u/6 coh=%u/6 snr=%u.%u best=%u%% rs_try=%lu rs_fail=%lu bins=[%x,%x,%x,%x,%x,%x]",
+          now_hearing ? "HEARING_TONES" : "TONES_ENDED",
+          (unsigned)runtime.acoustic_rx.last_peak_pcm,
+          (unsigned)runtime.acoustic_rx.tonal_bands,
+          (unsigned)runtime.acoustic_rx.coherent_bands,
+          (unsigned)(runtime.acoustic_rx.last_band_snr_x10 / 10U),
+          (unsigned)(runtime.acoustic_rx.last_band_snr_x10 % 10U),
+          (unsigned)runtime.acoustic_rx.last_best_detected_pct,
+          (unsigned long)runtime.acoustic_rx.rs_attempts,
+          (unsigned long)runtime.acoustic_rx.rs_failures,
+          (unsigned)runtime.acoustic_rx.last_bins[0],
+          (unsigned)runtime.acoustic_rx.last_bins[1],
+          (unsigned)runtime.acoustic_rx.last_bins[2],
+          (unsigned)runtime.acoustic_rx.last_bins[3],
+          (unsigned)runtime.acoustic_rx.last_bins[4],
+          (unsigned)runtime.acoustic_rx.last_bins[5]);
+      if (!now_hearing) {
+        runtime.acoustic_rx.last_best_detected_pct = 0U;
+      }
+    } else {
+      static uint32_t prov_log_tick = 0U;
+      prov_log_tick++;
+      /* ~320 ms cadence while hearing tones, or ~3 s cadence while searching for Wi-Fi. */
+      const bool should_log =
+          (now_hearing && (prov_log_tick % 16U) == 0U) ||
+          (!runtime.view.wifi_connected && (prov_log_tick % 150U) == 0U);
+      if (should_log) {
+        ESP_LOGI(
+            tag,
+            "[PROV-RX] %s peak=%u tonal=%u/6 coh=%u/6 snr=%u.%u best=%u%% rs_try=%lu rs_fail=%lu bins=[%x,%x,%x,%x,%x,%x]",
+            now_hearing ? "rx" : "idle",
+            (unsigned)runtime.acoustic_rx.last_peak_pcm,
+            (unsigned)runtime.acoustic_rx.tonal_bands,
+            (unsigned)runtime.acoustic_rx.coherent_bands,
+            (unsigned)(runtime.acoustic_rx.last_band_snr_x10 / 10U),
+            (unsigned)(runtime.acoustic_rx.last_band_snr_x10 % 10U),
+            (unsigned)runtime.acoustic_rx.last_best_detected_pct,
+            (unsigned long)runtime.acoustic_rx.rs_attempts,
+            (unsigned long)runtime.acoustic_rx.rs_failures,
+            (unsigned)runtime.acoustic_rx.last_bins[0],
+            (unsigned)runtime.acoustic_rx.last_bins[1],
+            (unsigned)runtime.acoustic_rx.last_bins[2],
+            (unsigned)runtime.acoustic_rx.last_bins[3],
+            (unsigned)runtime.acoustic_rx.last_bins[4],
+            (unsigned)runtime.acoustic_rx.last_bins[5]);
+      }
+    }
+    if (decoded) {
+      const enum iterate_kit_provisioning_frame_status pstatus =
+          iterate_kit_provisioning_assembler_feed(
+              &runtime.provisioning_assembler,
+              acoustic_frame,
+              &runtime.pending_configuration);
+      if (pstatus == ITERATE_KIT_PROVISIONING_FRAME_CHUNK_ACCEPTED) {
+        atomic_store_explicit(
+            &runtime.acoustic_receiving, true, memory_order_release);
+        ESP_LOGI(
+            tag,
+            "[PROV] chunk %u/%u received",
+            (unsigned)(runtime.provisioning_assembler.last_seq + 1U),
+            (unsigned)runtime.provisioning_assembler.total);
+      } else if (pstatus == ITERATE_KIT_PROVISIONING_FRAME_COMPLETE) {
+        atomic_store_explicit(
+            &runtime.acoustic_receiving, true, memory_order_release);
+        atomic_store_explicit(
+            &runtime.provisioning_ready, true, memory_order_release);
+        ESP_LOGI(
+            tag,
+            "[PROV] complete configuration decoded (ssid=%s)",
+            runtime.pending_configuration.wifi_ssid);
+      } else {
+        ESP_LOGW(
+            tag,
+            "[PROV-RX] frame decoded by RS but rejected by assembler (status=%d magic=0x%02x 0x%02x)",
+            (int)pstatus,
+            (unsigned)acoustic_frame[0],
+            (unsigned)acoustic_frame[1]);
+      }
+    }
+  } else {
+    atomic_store_explicit(&runtime.acoustic_hearing, false, memory_order_release);
+  }
+  if (runtime.unprovisioned_mode) {
     return;
   }
   memset(&meta, 0, sizeof(meta));
@@ -1698,6 +2180,11 @@ static bool initialise_rings(void) {
 
 /* Defined beside health_json, which it adapts. */
 static size_t render_health(void *context, char *out, size_t capacity);
+static enum iterate_kit_status speaker_play_url_cb(
+    void *context, const struct iterate_kit_speaker_play_url_request *request);
+static enum iterate_kit_status speaker_play_pcm_cb(
+    void *context, const struct iterate_kit_speaker_play_pcm_request *request);
+static enum iterate_kit_status speaker_stop_cb(void *context);
 
 static bool initialise_connection(void) {
   /*
@@ -1723,8 +2210,18 @@ static bool initialise_connection(void) {
    * too quiet. The driver keeps its ceiling; the knob is now a call away.
    */
   {
-    if (iterate_kit_speaker_init(&speaker, &runtime.facts->speaker) ==
-        ITERATE_KIT_OK) {
+    struct iterate_kit_speaker_driver drv = runtime.facts->speaker;
+    const char *mind_host = runtime.configuration.os_base_url;
+    if (strncmp(mind_host, "https://", 8U) == 0) {
+      mind_host += 8U;
+    } else if (strncmp(mind_host, "http://", 7U) == 0) {
+      mind_host += 7U;
+    }
+    drv.mind_host = mind_host;
+    drv.play_url = speaker_play_url_cb;
+    drv.play_pcm = speaker_play_pcm_cb;
+    drv.stop = speaker_stop_cb;
+    if (iterate_kit_speaker_init(&speaker, &drv) == ITERATE_KIT_OK) {
       modules[module_count++] = iterate_kit_speaker_module(&speaker);
     }
   }
@@ -1891,6 +2388,8 @@ static size_t health_json(char *out, size_t capacity) {
     /* Boot & call timings on this device's clock (0 until reached). */
     {"bootToWsMs", runtime.boot_to_ws_ms},
     {"bootToReadyMs", runtime.boot_to_ready_ms},
+    {"pressToJoinMs", runtime.press_to_join_ms},
+    {"pressToOfferMs", runtime.press_to_offer_ms},
     {"pressToAcceptedMs", runtime.press_to_accepted_ms},
     {"pressToFirstAudioMs", runtime.press_to_first_audio_ms},
     {"deviceReady", device_bound() ? 1U : 0U},
@@ -2037,8 +2536,13 @@ static size_t health_json(char *out, size_t capacity) {
   char clock[20];
   if (!clock_slug(clock, sizeof(clock))) clock[0] = '\0';
   iterate_kit_webrtc_stats_t pub_stats, sub_stats;
-  iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
-  iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  if (runtime.pcm_ws != NULL) {
+    iterate_kit_pcm_ws_stats(runtime.pcm_ws, &pub_stats);
+    sub_stats = pub_stats;
+  } else {
+    iterate_kit_webrtc_stats(runtime.webrtc_pub, &pub_stats);
+    iterate_kit_webrtc_stats(runtime.webrtc_sub, &sub_stats);
+  }
   iterate_kit_webrtc_stats_t webrtc_stats = {
     .opus_tx_frames = pub_stats.opus_tx_frames,
     .opus_rx_frames = sub_stats.opus_rx_frames,
@@ -2064,6 +2568,7 @@ static size_t health_json(char *out, size_t capacity) {
       ",\"webrtcState\":%d"
       ",\"webrtcSubState\":%d"
       ",\"callSignalState\":%d"
+      ",\"callContext\":\"%s\""
       ",\"webrtcPage\":\"%s\""
       ",\"webrtcSubscribedTrack\":\"%s\""
       ",\"webrtcLastError\":\"%s\""
@@ -2094,9 +2599,14 @@ static size_t health_json(char *out, size_t capacity) {
           : (int64_t)iterate_kit_voice_elapsed_ms(
                 runtime.first_mic_append_at_ms, runtime.activation_started_at_ms),
       now,
-      atomic_load_explicit(&runtime.webrtc_pub_state, memory_order_acquire),
-      atomic_load_explicit(&runtime.webrtc_sub_state, memory_order_acquire),
+      runtime.pcm_ws != NULL
+          ? atomic_load_explicit(&runtime.pcm_ws_state, memory_order_acquire)
+          : atomic_load_explicit(&runtime.webrtc_pub_state, memory_order_acquire),
+      runtime.pcm_ws != NULL
+          ? atomic_load_explicit(&runtime.pcm_ws_state, memory_order_acquire)
+          : atomic_load_explicit(&runtime.webrtc_sub_state, memory_order_acquire),
       (int)runtime.call_signal.state,
+      target_call_context(),
       runtime.call_signal.page,
       runtime.call_signal.subscribed_track,
       runtime.call_signal.last_error,
@@ -2259,10 +2769,10 @@ static bool start_board(void) {
    * them are what a board's DSP reads and writes every frame, and the one
    * board with a real canceller runs esp-sr over them inline.
    */
-  static int16_t bridge_near[ITERATE_KIT_VOICE_FRAME_SAMPLES];
-  static int16_t bridge_reference[ITERATE_KIT_VOICE_FRAME_SAMPLES];
-  static int16_t bridge_clean[ITERATE_KIT_VOICE_FRAME_SAMPLES];
-  static int16_t bridge_egress[ITERATE_KIT_VOICE_FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t bridge_near[ITERATE_KIT_VOICE_FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t bridge_reference[ITERATE_KIT_VOICE_FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t bridge_clean[ITERATE_KIT_VOICE_FRAME_SAMPLES];
+  EXT_RAM_BSS_ATTR static int16_t bridge_egress[ITERATE_KIT_VOICE_FRAME_SAMPLES];
   struct iterate_kit_board_audio audio;
   memset(&audio, 0, sizeof(audio));
   if (!runtime.board->start(runtime.board_context, &audio)) return false;
@@ -2325,20 +2835,146 @@ enum {
 static void status_voice_init(void) {
   const enum iterate_kit_status_voice voice =
       (enum iterate_kit_status_voice)runtime.configuration.status_voice;
-  runtime.status_voice.enabled =
-      runtime.board->play_clip != NULL && voice != ITERATE_KIT_STATUS_VOICE_OFF;
-  const bool narrate = iterate_kit_platform_reset_by_person();
+  /* Offline IMA ADPCM prompts play through audio_player -> on_speaker_pcm directly. */
+  runtime.status_voice.enabled = (voice != ITERATE_KIT_STATUS_VOICE_OFF);
+  /* Narrate boot on power-on, button/USB reset, or software restart (stay quiet only on crash/WDT). */
+  const bool narrate = true;
   iterate_kit_announcer_init(&runtime.status_voice.announcer, narrate, now_ms(NULL));
   ESP_LOGI(
       tag, "status prompts: %s (reset: %s)",
-      runtime.status_voice.enabled ? "wav-ready" : "off",
+      runtime.status_voice.enabled ? "adpcm-ready" : "off",
       iterate_kit_platform_reset_reason_name());
 }
 
-/* Hook for embedded 16 kHz mono WAV feedback clips (ElevenLabs/Gemini recordings). */
+static void audio_player_flush_cb(void *context) {
+  (void)context;
+  iterate_kit_audio_url_stream_stop();
+  (void)abandon_speaker_audio();
+}
+
+static void audio_player_emit_pcm_cb(
+    void *context, const uint8_t *pcm, size_t bytes) {
+  (void)context;
+  on_speaker_pcm(NULL, pcm, bytes);
+}
+
+static const struct iterate_kit_audio_player_sink voice_audio_sink = {
+  .context = NULL,
+  .flush = audio_player_flush_cb,
+  .emit_pcm = audio_player_emit_pcm_cb,
+};
+
+static enum iterate_kit_status speaker_play_url_cb(
+    void *context, const struct iterate_kit_speaker_play_url_request *request) {
+  (void)context;
+  if (request == NULL || request->url == NULL || request->url[0] == '\0') {
+    return ITERATE_KIT_INVALID_ARGUMENT;
+  }
+  uint32_t gen = 0U;
+  /* Ogg Vorbis is decoded in PSRAM by audio_url_stream and fed as PCM16. */
+  const enum iterate_kit_audio_format player_fmt =
+      request->format == ITERATE_KIT_AUDIO_FORMAT_OGG_VORBIS
+          ? ITERATE_KIT_AUDIO_FORMAT_PCM16
+          : request->format;
+  const enum iterate_kit_audio_arbitration arb = iterate_kit_audio_player_begin(
+      &runtime.audio_player, &voice_audio_sink, request->priority, player_fmt, &gen);
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_REJECTED) return ITERATE_KIT_BACKPRESSURE;
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_INVALID) return ITERATE_KIT_INVALID_ARGUMENT;
+
+  struct iterate_kit_audio_url_stream_request stream_req = {
+    .url = request->url,
+    .format = request->format,
+    .generation = gen,
+    .has_aes_key = request->has_aes_key,
+  };
+  if (request->has_aes_key) {
+    memcpy(stream_req.aes_key, request->aes_key, sizeof(stream_req.aes_key));
+  }
+  if (!iterate_kit_audio_url_stream_start(&stream_req)) {
+    (void)iterate_kit_audio_player_finish(&runtime.audio_player, gen);
+    return ITERATE_KIT_UNAVAILABLE;
+  }
+  return ITERATE_KIT_OK;
+}
+
+static enum iterate_kit_status speaker_play_pcm_cb(
+    void *context, const struct iterate_kit_speaker_play_pcm_request *request) {
+  (void)context;
+  if (request == NULL || request->bytes == NULL || request->length == 0U) {
+    return ITERATE_KIT_INVALID_ARGUMENT;
+  }
+  uint32_t gen = 0U;
+  const enum iterate_kit_audio_arbitration arb = iterate_kit_audio_player_begin(
+      &runtime.audio_player, &voice_audio_sink, request->priority, request->format, &gen);
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_REJECTED) return ITERATE_KIT_UNAVAILABLE;
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_INVALID) return ITERATE_KIT_INVALID_ARGUMENT;
+  const bool ok = iterate_kit_audio_player_feed(
+      &runtime.audio_player, &voice_audio_sink, gen, request->bytes, request->length);
+  flush_speaker_partial();
+  (void)iterate_kit_audio_player_finish(&runtime.audio_player, gen);
+  if (!ok) return ITERATE_KIT_INVALID_ARGUMENT;
+  atomic_store_explicit(
+      &runtime.speaker_answer_done_generation,
+      atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
+      memory_order_release);
+  return ITERATE_KIT_OK;
+}
+
+static enum iterate_kit_status speaker_stop_cb(void *context) {
+  (void)context;
+  iterate_kit_audio_url_stream_stop();
+  (void)iterate_kit_audio_player_stop(
+      &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
+  return ITERATE_KIT_OK;
+}
+
+static void append_device_ring_event(
+    const char *type, const char *ctx, const char *caller, const char *reason) {
+  if (runtime.device_stream.state != ITERATE_KIT_STREAM_READY) return;
+  char ev[384];
+  int n;
+  if (reason != NULL && reason[0] != '\0') {
+    n = snprintf(
+        ev, sizeof(ev),
+        "[{\"type\":\"%s\",\"payload\":{\"context\":\"%s\",\"caller\":\"%s\",\"reason\":\"%s\"}}]",
+        type, ctx ? ctx : "/agents/main", caller ? caller : "", reason);
+  } else {
+    n = snprintf(
+        ev, sizeof(ev),
+        "[{\"type\":\"%s\",\"payload\":{\"context\":\"%s\",\"caller\":\"%s\"}}]",
+        type, ctx ? ctx : "/agents/main", caller ? caller : "");
+  }
+  if (n > 0 && (size_t)n < sizeof(ev)) {
+    (void)iterate_kit_stream_append(&runtime.device_stream, ev, (size_t)n);
+  }
+}
+
+/* Play embedded 16 kHz mono 4-bit IMA ADPCM spoken feedback clip through audio_player. */
 static void status_voice_say(enum iterate_kit_announcement phrase, uint64_t now) {
-  (void)now;
   ESP_LOGI(tag, "status prompt: \"%s\"", iterate_kit_announcement_text(phrase));
+  if (phrase <= ITERATE_KIT_ANNOUNCEMENT_NONE || phrase >= ITERATE_KIT_ANNOUNCEMENT_COUNT) {
+    return;
+  }
+  const struct iterate_kit_offline_prompt clip = iterate_kit_offline_prompts[phrase];
+  if (clip.adpcm == NULL || clip.adpcm_bytes == 0U) return;
+  board_phase(ITERATE_KIT_VOICE_PHASE_FEEDING);
+  const enum iterate_kit_audio_arbitration arb = iterate_kit_audio_player_play_flash_adpcm(
+      &runtime.audio_player,
+      &voice_audio_sink,
+      ITERATE_KIT_AUDIO_PRIORITY_PROMPT,
+      clip.adpcm,
+      clip.adpcm_bytes);
+  if (arb == ITERATE_KIT_AUDIO_ARBITRATION_ADMITTED ||
+      arb == ITERATE_KIT_AUDIO_ARBITRATION_PREEMPTED) {
+    flush_speaker_partial();
+    atomic_store_explicit(
+        &runtime.speaker_answer_done_generation,
+        atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
+        memory_order_release);
+    const uint64_t duration_ms = ((uint64_t)clip.sample_count * 1000U) / 16000U;
+    runtime.status_voice.busy_until_ms = now + duration_ms + 250U;
+    runtime.status_voice.speaker_raised = true;
+  }
 }
 
 static void status_voice_step(bool started, bool wake_word) {
@@ -2427,15 +3063,47 @@ bool iterate_kit_voice_loop_init(
   /* Drain the control inbox at the WebSocket task's priority so producer and
    * consumer round-robin under sustained speaker traffic. */
   vTaskPrioritySet(NULL, 5);
+  iterate_kit_acoustic_rx_init(
+      &runtime.acoustic_rx, ITERATE_KIT_VOICE_SAMPLE_RATE_HZ);
+  iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+  runtime.unprovisioned_mode = false;
+  runtime.provisioning_mode_explicit = false;
+  runtime.view.provisioning_listening = false;
+  runtime.view.provisioning_receiving = false;
+  runtime.view.provisioning_success = false;
+  atomic_store_explicit(&runtime.acoustic_listening, false, memory_order_release);
+  atomic_store_explicit(&runtime.acoustic_hearing, false, memory_order_release);
+  atomic_store_explicit(&runtime.acoustic_receiving, false, memory_order_release);
+  atomic_store_explicit(&runtime.provisioning_ready, false, memory_order_release);
   const struct iterate_kit_platform_provisioning_result configuration_result =
       iterate_kit_platform_read_provisioning(&runtime.configuration);
   if (configuration_result.status != ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
-    ESP_LOGE(
+    ESP_LOGW(
         tag,
-        "device is not provisioned: storage=%s",
+        "[PROV] STATE=LISTENING (unprovisioned: storage=%s) — waiting for setup sound",
         iterate_kit_platform_provisioning_status_name(
             configuration_result.status));
-    return false;
+    runtime.unprovisioned_mode = true;
+    runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_CONNECTING;
+    runtime.view.provisioning_listening = true;
+    runtime.view.status = "waiting for setup sound";
+    (void)esp_task_wdt_add(NULL);
+    if (!start_board()) {
+      park_with_fault("board bring-up failed");
+    }
+    atomic_store_explicit(&runtime.acoustic_listening, true, memory_order_release);
+    if (xTaskCreatePinnedToCore(
+            capture_task,
+            "vl-capture",
+            runtime.facts->capture_stack_bytes,
+            NULL,
+            16,
+            &capture_task_handle,
+            1) != pdPASS) {
+      park_with_fault("acoustic setup capture task failed");
+    }
+    present();
+    return true;
   }
   /*
    * Subscribe only after provisioning succeeds. An intentionally unprovisioned
@@ -2487,7 +3155,7 @@ bool iterate_kit_voice_loop_init(
   runtime.speaker_queue = xQueueCreateWithCaps(
       SPEAKER_QUEUE_DEPTH, sizeof(struct speaker_frame), MALLOC_CAP_SPIRAM);
   runtime.webrtc_rx_queue = xQueueCreateWithCaps(
-      32U, FRAME_BYTES, MALLOC_CAP_SPIRAM);
+      128U, sizeof(struct pcm_rx_frame), MALLOC_CAP_SPIRAM);
   runtime.webrtc_sdp_queue = xQueueCreateWithCaps(
       2U, sizeof(struct webrtc_local_sdp_msg), MALLOC_CAP_SPIRAM);
   if (runtime.mic_queue == NULL || runtime.speaker_queue == NULL ||
@@ -2582,6 +3250,103 @@ void iterate_kit_voice_loop_step(void) {
   static uint64_t next_control_poll_at;
   {
     (void)esp_task_wdt_reset();
+    if (atomic_exchange_explicit(
+            &runtime.provisioning_ready, false, memory_order_acq_rel)) {
+      const bool wifi_only = runtime.pending_configuration.os_base_url[0] == '\0';
+      if (wifi_only) {
+        if (runtime.unprovisioned_mode) {
+          ESP_LOGW(
+              tag,
+              "[PROV] ignoring Wi-Fi-only burst on unprovisioned device (needs full Mind login)");
+          iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+        } else {
+          struct iterate_kit_configuration merged = runtime.configuration;
+          if (iterate_kit_configuration_add_wifi_lru(
+                  &merged,
+                  runtime.pending_configuration.wifi_ssid,
+                  runtime.pending_configuration.wifi_password,
+                  ITERATE_KIT_PROVISIONING_WIFI_LRU_SLOTS)) {
+            ESP_LOGI(
+                tag,
+                "[PROV] STATE=WIFI_ADDED ssid=%s slots=%u",
+                merged.wifi_ssid,
+                (unsigned)merged.wifi_network_count);
+            const struct iterate_kit_platform_provisioning_result wr =
+                iterate_kit_platform_write_provisioning(&merged);
+            if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
+              runtime.view.provisioning_listening = false;
+              runtime.view.provisioning_receiving = false;
+              runtime.view.provisioning_success = true;
+              runtime.view.status = "Wi-Fi added — restarting";
+              for (int step = 0; step < 30; ++step) {
+                (void)esp_task_wdt_reset();
+                present();
+                DELAY_MS(30);
+              }
+              iterate_kit_platform_restart_with_note("acoustic wifi added");
+              return;
+            }
+            ESP_LOGE(
+                tag,
+                "[PROV] Wi-Fi flash write failed: %s",
+                iterate_kit_platform_provisioning_status_name(wr.status));
+          }
+          iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+        }
+      } else {
+        if (!runtime.unprovisioned_mode) {
+          for (uint8_t i = 0U; i < runtime.configuration.wifi_network_count &&
+                               runtime.pending_configuration.wifi_network_count <
+                                   ITERATE_KIT_PROVISIONING_WIFI_LRU_SLOTS;
+               ++i) {
+            if (runtime.configuration.wifi_networks[i].ssid[0] != '\0' &&
+                strcmp(runtime.configuration.wifi_networks[i].ssid,
+                       runtime.pending_configuration.wifi_ssid) != 0) {
+              runtime.pending_configuration
+                  .wifi_networks[runtime.pending_configuration.wifi_network_count++] =
+                  runtime.configuration.wifi_networks[i];
+            }
+          }
+        }
+        ESP_LOGI(
+            tag,
+            "[PROV] STATE=PROVISIONED ssid=%s url=%s",
+            runtime.pending_configuration.wifi_ssid,
+            runtime.pending_configuration.os_base_url);
+        const struct iterate_kit_platform_provisioning_result wr =
+            iterate_kit_platform_write_provisioning(&runtime.pending_configuration);
+        if (wr.status == ITERATE_KIT_PLATFORM_PROVISIONING_OK) {
+          runtime.view.provisioning_listening = false;
+          runtime.view.provisioning_receiving = false;
+          runtime.view.provisioning_success = true;
+          runtime.view.status = "setup saved — restarting";
+          for (int step = 0; step < 30; ++step) {
+            (void)esp_task_wdt_reset();
+            present();
+            DELAY_MS(30);
+          }
+          iterate_kit_platform_restart_with_note("acoustic provisioning complete");
+          return;
+        }
+        ESP_LOGE(
+            tag,
+            "[PROV] flash write failed: %s",
+            iterate_kit_platform_provisioning_status_name(wr.status));
+        iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+        atomic_store_explicit(
+            &runtime.acoustic_receiving, false, memory_order_release);
+      }
+    }
+    if (runtime.unprovisioned_mode) {
+      runtime.view.provisioning_listening = true;
+      runtime.view.status = "waiting for setup sound";
+      present();
+      return;
+    }
     (void)iterate_kit_itx_transport_poll(&transport, 16U);
     /* A call whose answer waits on hardware (a screen refresh) is answered here. */
     iterate_kit_peer_step(&runtime.peer);
@@ -2600,31 +3365,153 @@ void iterate_kit_voice_loop_step(void) {
       if (runtime.board->poll != NULL) {
         runtime.board->poll(runtime.board_context, &runtime.intent);
       }
+      if (runtime.intent.enter_provisioning) {
+        runtime.provisioning_mode_explicit = !runtime.provisioning_mode_explicit;
+        if (runtime.provisioning_mode_explicit) {
+          if (runtime.activation_live) {
+            end_local_activation("provisioning", "waiting for setup sound");
+          }
+          iterate_kit_provisioning_assembler_reset(&runtime.provisioning_assembler);
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+          runtime.view.status = "waiting for setup sound";
+          ESP_LOGI(tag, "[PROV] STATE=LISTENING (explicit)");
+        } else {
+          atomic_store_explicit(
+              &runtime.acoustic_receiving, false, memory_order_release);
+          ESP_LOGI(tag, "[PROV] STATE=IDLE (cancelled)");
+        }
+      }
     }
     /*
-     * ...and the remote press, every pass: conversation.start()/end() latched
-     * the start_call/end_call edges a press gives. The intent block below
-     * applies the end first, so an end and a start in one pass are a restart.
+     * ...and the remote press, every pass: conversation.start()/join()/stream()/end()
+     * latched the edges and optional target context/inviteAi/say. The intent block
+     * below applies the end first, so an end and a start in one pass are a restart.
      */
+    const bool remote_control_start =
+        runtime.conversation_control.start_stream ||
+        runtime.conversation_control.start_call ||
+        runtime.conversation_control.join_call;
     if (runtime.conversation_control.start_stream) {
+      const char *next_ctx = runtime.conversation_control.context[0] != '\0'
+          ? runtime.conversation_control.context
+          : "/agents/main";
+      if (runtime.activation_live && strcmp(target_call_context(), next_ctx) != 0) {
+        runtime.intent.end_call = true;
+      }
+      snprintf(runtime.call_context, sizeof(runtime.call_context), "%s", next_ctx);
+      runtime.pending_say[0] = '\0';
       runtime.webrtc_always_on = true;
       runtime.webrtc_invite_ai = false;
       runtime.intent.start_call = true;
     }
     if (runtime.conversation_control.start_call) {
+      const char *next_ctx = runtime.conversation_control.context[0] != '\0'
+          ? runtime.conversation_control.context
+          : "/agents/main";
+      if (runtime.activation_live && strcmp(target_call_context(), next_ctx) != 0) {
+        runtime.intent.end_call = true;
+      }
+      snprintf(runtime.call_context, sizeof(runtime.call_context), "%s", next_ctx);
+      snprintf(runtime.pending_say, sizeof(runtime.pending_say), "%s", runtime.conversation_control.say);
       runtime.webrtc_always_on = false;
-      runtime.webrtc_invite_ai = true;
+      runtime.webrtc_invite_ai = runtime.conversation_control.has_invite_ai
+          ? runtime.conversation_control.invite_ai
+          : true;
       runtime.intent.start_call = true;
     }
-    if (runtime.conversation_control.end_call) {
+    if (runtime.conversation_control.join_call) {
+      if (runtime.activation_live) {
+        runtime.intent.end_call = true;
+      }
+      snprintf(runtime.call_context, sizeof(runtime.call_context), "%s", runtime.conversation_control.context);
+      snprintf(runtime.pending_say, sizeof(runtime.pending_say), "%s", runtime.conversation_control.say);
       runtime.webrtc_always_on = false;
+      runtime.webrtc_invite_ai = runtime.conversation_control.invite_ai;
+      runtime.intent.start_call = true;
+    }
+    if (runtime.conversation_control.ring_call) {
+      if (!runtime.activation_live) {
+        const char *next_ctx = runtime.conversation_control.context[0] != '\0'
+            ? runtime.conversation_control.context
+            : "/agents/main";
+        snprintf(runtime.ring_context, sizeof(runtime.ring_context), "%s", next_ctx);
+        snprintf(runtime.ring_caller, sizeof(runtime.ring_caller), "%s", runtime.conversation_control.caller);
+        snprintf(runtime.ring_say, sizeof(runtime.ring_say), "%s", runtime.conversation_control.say);
+        runtime.ring_invite_ai = runtime.conversation_control.has_invite_ai
+            ? runtime.conversation_control.invite_ai
+            : true;
+        const uint64_t now_ring = now_ms(NULL);
+        const uint32_t timeout_ms = runtime.conversation_control.ring_timeout_ms >= 1000U
+            ? runtime.conversation_control.ring_timeout_ms
+            : 30000U;
+        runtime.ringing_active = true;
+        runtime.ringing_started_at_ms = now_ring;
+        runtime.ringing_expires_at_ms = now_ring + timeout_ms;
+        runtime.ringing_next_prompt_at_ms = now_ring;
+        runtime.view.ringing = true;
+        append_device_ring_event("device/call-ringing", runtime.ring_context, runtime.ring_caller, NULL);
+        ESP_LOGI(tag, "incoming call ringing (context=%s caller=%s)",
+                 runtime.ring_context, runtime.ring_caller);
+      }
+    }
+    if (runtime.conversation_control.cancel_ring && runtime.ringing_active) {
+      runtime.ringing_active = false;
+      runtime.view.ringing = false;
+      (void)iterate_kit_audio_player_stop(
+          &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
+      append_device_ring_event("device/call-missed", runtime.ring_context, runtime.ring_caller, "cancelled");
+    }
+    if (runtime.conversation_control.end_call) {
+      if (runtime.ringing_active) {
+        runtime.ringing_active = false;
+        runtime.view.ringing = false;
+        (void)iterate_kit_audio_player_stop(
+            &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
+        append_device_ring_event("device/call-missed", runtime.ring_context, runtime.ring_caller, "declined");
+      }
+      runtime.webrtc_always_on = false;
+      if (!remote_control_start) {
+        runtime.call_context[0] = '\0';
+        runtime.pending_say[0] = '\0';
+      }
       runtime.intent.end_call = true;
     }
     runtime.conversation_control = (struct iterate_kit_conversation_control){0};
-    /* Physical button press always invites the AI; physical end/mute clears always-on. */
-    if (runtime.intent.end_call || runtime.intent.microphone_muted) {
+    /* Button press while ringing PICKS UP the incoming call into ring_context! */
+    if (runtime.ringing_active) {
+      const uint64_t now_ring = now_ms(NULL);
+      if (runtime.intent.start_call && !remote_control_start) {
+        runtime.ringing_active = false;
+        runtime.view.ringing = false;
+        (void)iterate_kit_audio_player_stop(
+            &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
+        snprintf(runtime.call_context, sizeof(runtime.call_context), "%s", runtime.ring_context);
+        snprintf(runtime.pending_say, sizeof(runtime.pending_say), "%s", runtime.ring_say);
+        runtime.webrtc_always_on = false;
+        runtime.webrtc_invite_ai = runtime.ring_invite_ai;
+        append_device_ring_event("device/call-answered", runtime.ring_context, runtime.ring_caller, NULL);
+        ESP_LOGI(tag, "incoming call answered via button (context=%s)", runtime.call_context);
+      } else if ((runtime.intent.end_call && !remote_control_start) ||
+                 runtime.intent.microphone_muted ||
+                 now_ring >= runtime.ringing_expires_at_ms) {
+        const char *reason = now_ring >= runtime.ringing_expires_at_ms ? "timeout" : "declined";
+        runtime.ringing_active = false;
+        runtime.view.ringing = false;
+        (void)iterate_kit_audio_player_stop(
+            &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_PROMPT);
+        append_device_ring_event("device/call-missed", runtime.ring_context, runtime.ring_caller, reason);
+      } else if (now_ring >= runtime.ringing_next_prompt_at_ms) {
+        status_voice_say(ITERATE_KIT_ANNOUNCEMENT_INCOMING_CALL, now_ring);
+        runtime.ringing_next_prompt_at_ms = now_ring + 4500U;
+      }
+    } else if ((runtime.intent.end_call && !remote_control_start) || runtime.intent.microphone_muted) {
       runtime.webrtc_always_on = false;
-    } else if (runtime.intent.start_call && !runtime.webrtc_always_on) {
+      runtime.call_context[0] = '\0';
+      runtime.pending_say[0] = '\0';
+    } else if (runtime.intent.start_call && !remote_control_start && !runtime.webrtc_always_on) {
+      runtime.call_context[0] = '\0';
+      runtime.pending_say[0] = '\0';
       runtime.webrtc_invite_ai = true;
     }
     /* In always-on ("baby monitor") mode, auto-republish whenever mounted and idle. */
@@ -2639,7 +3526,6 @@ void iterate_kit_voice_loop_step(void) {
      * live, readiness also requires that stream.
      */
     {
-      static bool published_link_ready = true;
       const bool api_ready =
           transport.state == ITERATE_KIT_ITX_READY &&
           runtime.connection.state == ITERATE_KIT_ITX_CONNECTION_READY;
@@ -2655,10 +3541,14 @@ void iterate_kit_voice_loop_step(void) {
       }
       runtime.view.api_ready = api_ready;
       runtime.view.stream_ready = stream_ready;
-      if (ready != published_link_ready) {
-        published_link_ready = ready;
-        runtime.view.link_ready = ready;
+      {
+        struct iterate_kit_itx_transport_metrics wifi_metrics = {0};
+        iterate_kit_itx_transport_metrics(&transport, &wifi_metrics);
+        runtime.view.wifi_connected =
+            wifi_metrics.wifi_status == ITERATE_KIT_WIFI_JOINED || api_ready;
+        runtime.view.credential_refused = wifi_metrics.credential_refused;
       }
+      runtime.view.link_ready = ready;
     }
     /*
      * INTENT IS THE LOOP'S, and this is the only place a control changes it.
@@ -2682,12 +3572,24 @@ void iterate_kit_voice_loop_step(void) {
     const bool session_started = runtime.intent.start_call && !runtime.intent.microphone_muted &&
                                  !runtime.view.call_active;
     if (session_started) {
+      iterate_kit_audio_url_stream_stop();
+      (void)iterate_kit_audio_player_stop(
+          &runtime.audio_player, &voice_audio_sink, ITERATE_KIT_AUDIO_PRIORITY_ANNOUNCEMENT);
       runtime.view.wants_call = true;
       ESP_LOGI(tag, "control: starting call");
     }
     /* The board's start, accepted or not: it chimed or stayed quiet for it already. */
     status_voice_step(
         runtime.intent.start_call && !runtime.intent.microphone_muted, runtime.intent.wake_word);
+    if (session_started) {
+      /* Claim CALL priority so playUrl / playPcm / music cannot interrupt a live call. */
+      (void)iterate_kit_audio_player_begin(
+          &runtime.audio_player,
+          &voice_audio_sink,
+          ITERATE_KIT_AUDIO_PRIORITY_CALL,
+          ITERATE_KIT_AUDIO_FORMAT_PCM16,
+          &runtime.audio_call_gen);
+    }
     runtime.intent.start_call = false;
     runtime.intent.end_call = false;
     runtime.intent.wake_word = false;
@@ -2709,7 +3611,6 @@ void iterate_kit_voice_loop_step(void) {
         if (runtime.view.wants_call) {
           atomic_store_explicit(
               &runtime.capture_open, true, memory_order_release);
-          (void)abandon_speaker_audio();
           runtime.mic_flushed_at_ms = 0U;
           runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
           runtime.view.status = "listening";
@@ -2986,30 +3887,203 @@ void iterate_kit_voice_loop_step(void) {
       if (CONTROL_OUTBOX_SLOTS - outbox_metrics.current_slots >= 6U) {
         start_device_provisioning();
         bind_device_if_ready();
+        bind_call_stream_if_ready();
         press_if_ready();
       }
     }
 
     iterate_kit_call_signal_update(&runtime.call_signal);
+    if (runtime.call_signal.joined_sent && runtime.press_to_join_ms == 0U &&
+        runtime.activation_started_at_ms != 0U) {
+      runtime.press_to_join_ms = (uint32_t)iterate_kit_voice_elapsed_ms(
+          now, runtime.activation_started_at_ms);
+    }
     /* Drain local WebRTC SDPs (offer/renegotiation answer) on the Cap'n Web owner task. */
     {
       while (runtime.webrtc_sdp_queue != NULL &&
              xQueueReceive(runtime.webrtc_sdp_queue, &webrtc_sdp_rx_scratch, 0) == pdTRUE) {
         if (webrtc_sdp_rx_scratch.is_offer) {
-          (void)iterate_kit_call_signal_publish(
-              &runtime.call_signal, webrtc_sdp_rx_scratch.mid, webrtc_sdp_rx_scratch.sdp);
+          if (!runtime.activation_live) {
+            snprintf(
+                runtime.prewarmed_pub_offer_mid,
+                sizeof(runtime.prewarmed_pub_offer_mid),
+                "%s",
+                webrtc_sdp_rx_scratch.mid);
+            snprintf(
+                runtime.prewarmed_pub_offer_sdp,
+                sizeof(runtime.prewarmed_pub_offer_sdp),
+                "%s",
+                webrtc_sdp_rx_scratch.sdp);
+            runtime.prewarmed_pub_offer_valid = true;
+          } else {
+            if (runtime.press_to_offer_ms == 0U && runtime.activation_started_at_ms != 0U) {
+              runtime.press_to_offer_ms = (uint32_t)iterate_kit_voice_elapsed_ms(
+                  now_ms(NULL), runtime.activation_started_at_ms);
+            }
+            if (runtime.call_signal.has_media_facet) {
+              (void)iterate_kit_call_signal_publish(
+                  &runtime.call_signal, webrtc_sdp_rx_scratch.mid, webrtc_sdp_rx_scratch.sdp);
+            } else {
+              snprintf(
+                  runtime.pending_pub_offer_mid,
+                  sizeof(runtime.pending_pub_offer_mid),
+                  "%s",
+                  webrtc_sdp_rx_scratch.mid);
+              snprintf(
+                  runtime.pending_pub_offer_sdp,
+                  sizeof(runtime.pending_pub_offer_sdp),
+                  "%s",
+                  webrtc_sdp_rx_scratch.sdp);
+              runtime.pending_pub_offer_valid = true;
+            }
+          }
         } else {
           (void)iterate_kit_call_signal_renegotiate(
               &runtime.call_signal, webrtc_sdp_rx_scratch.sdp);
         }
       }
+      if (runtime.pending_pub_offer_valid && runtime.call_signal.has_media_facet) {
+        runtime.pending_pub_offer_valid = false;
+        (void)iterate_kit_call_signal_publish(
+            &runtime.call_signal, runtime.pending_pub_offer_mid, runtime.pending_pub_offer_sdp);
+      }
     }
-    /* Drain decoded remote WebRTC PCM frames into the shared speaker playout queue. */
-    {
-      static int16_t rx_pcm[FRAME_SAMPLES];
+    /* Handle legacy out-of-band clear if server sends text JSON. */
+    if (atomic_exchange_explicit(&runtime.pcm_ws_clear_requested, false, memory_order_acq_rel)) {
+      if (runtime.webrtc_rx_queue != NULL) (void)xQueueReset(runtime.webrtc_rx_queue);
+      webrtc_rx_partial_count = 0U;
+      (void)abandon_speaker_audio();
+      if (runtime.view.call_active) {
+        runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
+      }
+    }
+    /* Drain decoded remote PCM frames + in-band CLEAR_BEFORE / LAST_FRAME flags. */
+    if (runtime.activation_live && !runtime.pcm_ws_standby) {
+      EXT_RAM_BSS_ATTR static struct pcm_rx_frame rx_f;
       while (runtime.webrtc_rx_queue != NULL &&
-             xQueueReceive(runtime.webrtc_rx_queue, rx_pcm, 0) == pdTRUE) {
-        on_speaker_pcm(NULL, (const uint8_t *)rx_pcm, FRAME_BYTES);
+             xQueueReceive(runtime.webrtc_rx_queue, &rx_f, 0) == pdTRUE) {
+        if ((rx_f.flags & ITERATE_KIT_PCM_WS_FLAG_CLEAR_BEFORE) != 0U) {
+          (void)abandon_speaker_audio();
+          if (runtime.view.call_active) {
+            runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
+          }
+        }
+        if (rx_f.sample_count > 0U) {
+          on_speaker_pcm(NULL, (const uint8_t *)rx_f.samples, (size_t)rx_f.sample_count * sizeof(int16_t));
+        }
+        if ((rx_f.flags & ITERATE_KIT_PCM_WS_FLAG_LAST_FRAME) != 0U) {
+          flush_speaker_partial();
+          atomic_store_explicit(&runtime.answer_declared_done, true, memory_order_release);
+          atomic_store_explicit(
+              &runtime.speaker_answer_done_generation,
+              atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
+              memory_order_release);
+        }
+      }
+    }
+    /* Drain on-demand HTTPS URL stream chunks on the app task with 1x backpressure. */
+    {
+      EXT_RAM_BSS_ATTR static uint8_t url_chunk[ITERATE_KIT_AUDIO_URL_CHUNK_BYTES];
+      size_t chunk_len = 0U;
+      uint32_t chunk_gen = 0U;
+      bool chunk_done = false;
+      while (runtime.speaker_queue != NULL &&
+             uxQueueSpacesAvailable(runtime.speaker_queue) > 4U &&
+             iterate_kit_audio_url_stream_poll(
+                 url_chunk, sizeof(url_chunk), &chunk_len, &chunk_gen, &chunk_done)) {
+        if (chunk_len > 0U) {
+          if (!iterate_kit_audio_player_feed(
+                  &runtime.audio_player, &voice_audio_sink, chunk_gen, url_chunk, chunk_len)) {
+            iterate_kit_audio_url_stream_stop();
+            break;
+          }
+        }
+        if (chunk_done) {
+          flush_speaker_partial();
+          (void)iterate_kit_audio_player_finish(&runtime.audio_player, chunk_gen);
+          atomic_store_explicit(
+              &runtime.speaker_answer_done_generation,
+              atomic_load_explicit(&runtime.speaker_generation, memory_order_acquire),
+              memory_order_release);
+          break;
+        }
+      }
+    }
+    /* Pre-warm persistent standby binary PCM WebSocket once mounted and idle. */
+    if (!runtime.activation_live &&
+        runtime.pcm_ws == NULL &&
+        !runtime.pcm_ws_prewarm_in_flight &&
+        device_bound() &&
+        runtime.device_stream.state == ITERATE_KIT_STREAM_READY &&
+        now >= runtime.prewarm_after_ms) {
+      const char *home_ctx = "/agents/main";
+      const char *client_name = runtime.facts->device_name != NULL && runtime.facts->device_name[0] != '\0'
+          ? runtime.facts->device_name : "kit";
+      char page[ITERATE_KIT_CALL_PAGE_CAPACITY];
+      ++runtime.webrtc_call_seq;
+      snprintf(page, sizeof(page), "kit-%s-%" PRIu32, client_name, runtime.webrtc_call_seq);
+      const struct iterate_kit_call_signal_callbacks cbs = {
+        .context = NULL,
+        .on_joined = on_call_joined_cb,
+        .on_remote_sdp = on_call_remote_sdp_cb,
+        .on_device_socket = on_call_device_socket_cb,
+        .on_failed = on_call_failed_cb,
+      };
+      if (iterate_kit_call_signal_prewarm(
+              &runtime.call_signal, &cbs, &runtime.connection.session,
+              &runtime.device_stream, home_ctx, page, client_name) == CAPNWEB_OK) {
+        runtime.pcm_ws_prewarm_in_flight = true;
+      } else {
+        runtime.prewarm_after_ms = now + 5000U;
+      }
+    }
+    /* Drive direct binary PCM WebSocket audio leg when active (or reap failed standby). */
+    if (runtime.pcm_ws != NULL) {
+      const iterate_kit_webrtc_state_t pws =
+          (iterate_kit_webrtc_state_t)atomic_load_explicit(&runtime.pcm_ws_state, memory_order_acquire);
+      if (runtime.pcm_ws_standby) {
+        if (pws == ITERATE_KIT_WEBRTC_STATE_FAILED || pws == ITERATE_KIT_WEBRTC_STATE_CLOSED) {
+          iterate_kit_pcm_ws_close(runtime.pcm_ws);
+          runtime.pcm_ws = NULL;
+          runtime.pcm_ws_standby = false;
+          runtime.pcm_ws_context[0] = '\0';
+          runtime.pcm_ws_page[0] = '\0';
+          atomic_store_explicit(&runtime.pcm_ws_state, (int)ITERATE_KIT_WEBRTC_STATE_IDLE, memory_order_release);
+          runtime.prewarm_after_ms = now + 3000U;
+        }
+      } else if (pws == ITERATE_KIT_WEBRTC_STATE_CONNECTED) {
+        if (!runtime.view.call_active) {
+          runtime.view.call_active = true;
+          runtime.opening_outcome = OPENING_ACCEPTED;
+          runtime.opening_started_at_ms = 0U;
+          if (runtime.activation_started_at_ms != 0U &&
+              runtime.press_to_accepted_ms == 0U) {
+            runtime.press_to_accepted_ms = (uint32_t)iterate_kit_voice_elapsed_ms(
+                now, runtime.activation_started_at_ms);
+          }
+          runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
+          runtime.view.status = "";
+        }
+        /* Losslessly drain buffered opening + live mic frames over binary PCM WS. */
+        struct mic_frame mic_f;
+        int pushed = 0;
+        while (pushed < 8 && xQueueReceive(runtime.mic_queue, &mic_f, 0) == pdTRUE) {
+          if (!iterate_kit_pcm_ws_send_pcm(runtime.pcm_ws, mic_f.samples, FRAME_SAMPLES)) {
+            (void)xQueueSendToFront(runtime.mic_queue, &mic_f, 0);
+            break;
+          }
+          ++pushed;
+          if (runtime.activation_started_at_ms != 0U &&
+              runtime.first_mic_append_at_ms == 0U) {
+            runtime.first_mic_append_at_ms = now;
+          }
+        }
+        if (runtime.pending_say[0] != '\0' && runtime.call_started_sent) {
+          append_voice_say(current_call_stream(), runtime.pending_say);
+          runtime.pending_say[0] = '\0';
+        }
+      } else if (pws == ITERATE_KIT_WEBRTC_STATE_FAILED && runtime.activation_live) {
+        end_local_activation("media-failed", "call disconnected");
       }
     }
     /* Confirm published mic & push captured mic frames over WebRTC Opus when connected. */
@@ -3029,14 +4103,53 @@ void iterate_kit_voice_loop_step(void) {
           }
           runtime.view.screen = ITERATE_KIT_VOICE_SCREEN_LISTENING;
           runtime.view.status = "";
+          /* Trim leading dead silence from opening mic buffer (keeping <=200ms
+           * lead-in) so non-speech opening wait never adds backlog, while any
+           * speech spoken during connect is preserved losslessly. */
+          struct mic_frame trim_f;
+          while (uxQueueMessagesWaiting(runtime.mic_queue) > 10U &&
+                 xQueueReceive(runtime.mic_queue, &trim_f, 0) == pdTRUE) {
+            if (pcm_peak(trim_f.samples, FRAME_SAMPLES) >= 150U) {
+              (void)xQueueSendToFront(runtime.mic_queue, &trim_f, 0);
+              break;
+            }
+          }
+        }
+        /* Drain buffered opening + live mic frames:
+         * - During opening catch-up, preserve up to 1.5s of spoken opening words
+         *   while keeping pace bounded so server INPUT_TRIM_HIGH does not drop speech.
+         * - Once live, never allow mic_queue to accumulate multi-second lag. */
+        if (runtime.first_mic_append_at_ms != 0U &&
+            iterate_kit_voice_elapsed_ms(now, runtime.first_mic_append_at_ms) > 2500U) {
+          struct mic_frame drop_f;
+          while (uxQueueMessagesWaiting(runtime.mic_queue) > 8U &&
+                 xQueueReceive(runtime.mic_queue, &drop_f, 0) == pdTRUE) {
+          }
         }
         struct mic_frame mic_f;
-        while (xQueueReceive(runtime.mic_queue, &mic_f, 0) == pdTRUE) {
-          (void)iterate_kit_webrtc_send_pcm(runtime.webrtc_pub, mic_f.samples, FRAME_SAMPLES);
+        int pushed = 0;
+        while (pushed < 2 && xQueueReceive(runtime.mic_queue, &mic_f, 0) == pdTRUE) {
+          if (!iterate_kit_webrtc_send_pcm(runtime.webrtc_pub, mic_f.samples, FRAME_SAMPLES)) {
+            (void)xQueueSendToFront(runtime.mic_queue, &mic_f, 0);
+            break;
+          }
+          ++pushed;
           if (runtime.activation_started_at_ms != 0U &&
               runtime.first_mic_append_at_ms == 0U) {
             runtime.first_mic_append_at_ms = now;
           }
+        }
+      }
+      /* Emit deferred drop-in speech as soon as subscriber DTLS is connecting/connected
+       * so OpenAI synthesis overlaps with the ~150ms DTLS handshake. */
+      if (runtime.pending_say[0] != '\0' && runtime.call_started_sent) {
+        const iterate_kit_webrtc_state_t sub_ws =
+            (iterate_kit_webrtc_state_t)atomic_load_explicit(
+                &runtime.webrtc_sub_state, memory_order_acquire);
+        if (sub_ws == ITERATE_KIT_WEBRTC_STATE_CONNECTING ||
+            sub_ws == ITERATE_KIT_WEBRTC_STATE_CONNECTED) {
+          append_voice_say(current_call_stream(), runtime.pending_say);
+          runtime.pending_say[0] = '\0';
         }
       }
     }
@@ -3068,6 +4181,23 @@ void iterate_kit_voice_loop_step(void) {
    * than a lock round trip per setter, and because most panels are pumped by
    * their caller and this is that pump.
    */
+  runtime.view.provisioning_listening =
+      runtime.provisioning_mode_explicit ||
+      atomic_load_explicit(&runtime.acoustic_receiving, memory_order_acquire);
+  runtime.view.provisioning_receiving =
+      atomic_load_explicit(&runtime.acoustic_hearing, memory_order_acquire) ||
+      atomic_load_explicit(&runtime.acoustic_receiving, memory_order_acquire);
+  if (runtime.view.provisioning_receiving) {
+    runtime.view.status = "receiving setup sound";
+  } else if (runtime.view.provisioning_listening) {
+    runtime.view.status = "waiting for setup sound";
+  }
+  atomic_store_explicit(
+      &runtime.acoustic_listening,
+      runtime.view.provisioning_listening ||
+          (!runtime.activation_live && !runtime.view.call_active &&
+           !runtime.intent.microphone_muted),
+      memory_order_release);
   present();
 }
 
@@ -3096,11 +4226,17 @@ void iterate_kit_voice_view_lights(
   *out = (struct iterate_kit_conversation_visual_state){
     .network = view->link_ready ? ITERATE_KIT_NETWORK_CONNECTED
                                 : ITERATE_KIT_NETWORK_CONNECTING,
+    .wifi_connected = view->wifi_connected || view->link_ready,
     .reach = iterate_kit_reach_from(
         view->api_ready, view->stream_ready, view->call_active),
     .conversation_active = view->call_active,
     .media_ready = view->link_ready,
-    .media_failed = view->fault,
+    .media_failed =
+        view->fault || (view->credential_refused && !view->provisioning_listening),
+    .ringing = view->ringing,
+    .provisioning_listening = view->provisioning_listening,
+    .provisioning_receiving = view->provisioning_receiving,
+    .provisioning_success = view->provisioning_success,
     .microphone_listening = view->listening,
     .microphone_peak = view->microphone_peak,
     .speaker_peak = view->speaker_peak,

@@ -68,11 +68,21 @@ enum iterate_kit_reach {
  */
 struct iterate_kit_conversation_visual_state {
   enum iterate_kit_network_state network;
+  /** Wi-Fi link is joined (even if iterate /api is not yet connected). */
+  bool wifi_connected;
   /** How much of the chain to a live conversation is up; three pixels of it. */
   enum iterate_kit_reach reach;
   bool conversation_active;
   bool media_ready;
   bool media_failed;
+  /** Incoming call is ringing on this device (awaiting button pickup). */
+  bool ringing;
+  /** Listening for an acoustic setup/reprovisioning chirp (royal-blue pulse). */
+  bool provisioning_listening;
+  /** Actively hearing an acoustic setup/reprovisioning sound (electric shimmer). */
+  bool provisioning_receiving;
+  /** Valid acoustic provisioning frame decoded & saved (celebratory green flash). */
+  bool provisioning_success;
   /** Hardware microphone rail is cut: steady dim red, except during a fault. */
   bool microphone_muted;
   /**

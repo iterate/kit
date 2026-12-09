@@ -25,6 +25,7 @@ enum iterate_kit_platform_provisioning_status {
   ITERATE_KIT_PLATFORM_PROVISIONING_OPEN_FAILED,
   ITERATE_KIT_PLATFORM_PROVISIONING_READ_FAILED,
   ITERATE_KIT_PLATFORM_PROVISIONING_DECODE_FAILED,
+  ITERATE_KIT_PLATFORM_PROVISIONING_WRITE_FAILED,
 };
 
 struct iterate_kit_platform_provisioning_result {
@@ -39,6 +40,10 @@ void iterate_kit_darwin_provisioning_set_path(const char *path);
 struct iterate_kit_platform_provisioning_result
 iterate_kit_platform_read_provisioning(
     struct iterate_kit_configuration *configuration);
+
+struct iterate_kit_platform_provisioning_result
+iterate_kit_platform_write_provisioning(
+    const struct iterate_kit_configuration *configuration);
 
 const char *iterate_kit_platform_provisioning_status_name(
     enum iterate_kit_platform_provisioning_status status);

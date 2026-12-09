@@ -124,7 +124,9 @@ if (!existsSync(esp32simBin)) {
   process.exit(1);
 }
 if (!existsSync(romPath)) {
-  console.error(`ESP32-S3 mask ROM not found at ${romPath}. Run tools/fetch-demo-assets.sh --no-linux in ${simDir}.`);
+  console.error(
+    `ESP32-S3 mask ROM not found at ${romPath}. Run tools/fetch-demo-assets.sh --no-linux in ${simDir}.`,
+  );
   process.exit(1);
 }
 
@@ -144,15 +146,15 @@ for (const file of [bootloaderPath, ptablePath, appPath]) {
 // Assemble a full flash image so the unmodified bootloader + app + ITERKIT1 config partition boot cleanly.
 const flashSize = profile.flashMb * 1024 * 1024;
 const flash = Buffer.alloc(flashSize, 0xff);
-readFileSync(bootloaderPath).copy(flash, 0x0);
-readFileSync(ptablePath).copy(flash, 0x8000);
-readFileSync(appPath).copy(flash, 0x10000);
+flash.set(readFileSync(bootloaderPath), 0x0);
+flash.set(readFileSync(ptablePath), 0x8000);
+flash.set(readFileSync(appPath), 0x10000);
 if (existsSync(otaDataPath)) {
-  readFileSync(otaDataPath).copy(flash, profile.otaDataOffset);
+  flash.set(readFileSync(otaDataPath), profile.otaDataOffset);
 }
 
 if (values.config) {
-  readFileSync(values.config).copy(flash, profile.configOffset);
+  flash.set(readFileSync(values.config), profile.configOffset);
 } else {
   const refreshToken = values["refresh-token-file"]
     ? readFileSync(values["refresh-token-file"], "utf8").trim()
@@ -178,15 +180,24 @@ const flashImgPath = join(simOutDir, `${target}-flash.bin`);
 writeFileSync(flashImgPath, flash);
 
 const args: string[] = [
-  "--chip", "s3",
-  "--boot", "rom",
-  "--rom", romPath,
-  "--board", profile.board,
-  "--flash-mb", String(profile.flashMb),
-  "--psram-mb", String(profile.psramMb),
-  "--flash-image", flashImgPath,
-  "--wifi", `ssid=${values["wifi-ssid"]},psk=${values["wifi-password"]}`,
-  "--console", "both",
+  "--chip",
+  "s3",
+  "--boot",
+  "rom",
+  "--rom",
+  romPath,
+  "--board",
+  profile.board,
+  "--flash-mb",
+  String(profile.flashMb),
+  "--psram-mb",
+  String(profile.psramMb),
+  "--flash-image",
+  flashImgPath,
+  "--wifi",
+  `ssid=${values["wifi-ssid"]},psk=${values["wifi-password"]}`,
+  "--console",
+  "both",
   "--no-dump",
 ];
 
@@ -198,6 +209,8 @@ if (values.pcap) args.push("--pcap", values.pcap);
 if (values["max-seconds"]) args.push("--max-seconds", values["max-seconds"]);
 if (values.timeout) args.push("--timeout", values.timeout);
 
-console.log(`[kit-sim] target=${target} board=${profile.board} wifi=${values["wifi-ssid"]}${values.web ? ` web=http://127.0.0.1:${values.web}/` : ""}`);
+console.log(
+  `[kit-sim] target=${target} board=${profile.board} wifi=${values["wifi-ssid"]}${values.web ? ` web=http://127.0.0.1:${values.web}/` : ""}`,
+);
 const res = spawnSync(esp32simBin, args, { stdio: "inherit" });
 process.exit(res.status ?? 1);

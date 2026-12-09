@@ -102,6 +102,7 @@ function KitPage() {
         });
         return {
           wifi: input.wifi,
+          extraWifi: input.extraWifi,
           iterate: {
             baseUrl: info.platformOrigin,
             projectId: input.project.id,
@@ -166,12 +167,13 @@ function KitPage() {
             event.preventDefault();
             if (!project) return;
             const form = new FormData(event.currentTarget);
-            const { wifi, statusVoice } = readWifiFields(form);
+            const { wifi, extraWifi, statusVoice } = readWifiFields(form);
             preparing.mutate({
               project,
               openaiKey: String(form.get("openai-key") || ""),
               target: { kind: "project", name: project.slug },
               wifi,
+              extraWifi,
               statusVoice,
             });
           }}

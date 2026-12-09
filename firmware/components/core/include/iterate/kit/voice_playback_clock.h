@@ -64,6 +64,8 @@ struct iterate_kit_voice_playback_clock {
   uint32_t answer_emitted_ms;
   /** The worst lag any played frame was measured at; telemetry, never acted on. */
   uint32_t lag_max_ms;
+  /** Optional lower prefill threshold (bytes) for low-jitter direct binary WS; 0 uses default. */
+  uint32_t prefill_bytes_override;
 };
 
 enum iterate_kit_voice_playback_action {

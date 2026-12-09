@@ -19,6 +19,8 @@
     ".wrangler/",
     "firmware/.build/",
     "routeTree.gen.ts",
+    "public/vendor/",
+    "firmware/assets/prompts/prompts_generated.inc",
     "firmware/components/avatar/src/face_avatar_catalog_generated.inc",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",

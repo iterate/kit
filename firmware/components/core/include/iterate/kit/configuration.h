@@ -18,6 +18,7 @@ enum {
   ITERATE_KIT_CONFIGURATION_HEADER_SIZE = 16,
   ITERATE_KIT_WIFI_SSID_CAPACITY = 33,
   ITERATE_KIT_WIFI_PASSWORD_CAPACITY = 65,
+  ITERATE_KIT_WIFI_MAX_NETWORKS = 8,
   ITERATE_KIT_OS_BASE_URL_CAPACITY = 129,
   ITERATE_KIT_PROJECT_ID_CAPACITY = 65,
   ITERATE_KIT_PROJECT_API_KEY_CAPACITY = 129,
@@ -65,6 +66,11 @@ enum iterate_kit_configuration_platform {
   ITERATE_KIT_CONFIGURATION_PLATFORM_MIND,
 };
 
+struct iterate_kit_wifi_network {
+  char ssid[ITERATE_KIT_WIFI_SSID_CAPACITY];
+  char password[ITERATE_KIT_WIFI_PASSWORD_CAPACITY];
+};
+
 /**
  * Fixed-capacity, NUL-terminated boot configuration. The decoder allocates no
  * memory and clears every field on every error, so callers never observe a
@@ -75,6 +81,10 @@ enum iterate_kit_configuration_platform {
 struct iterate_kit_configuration {
   char wifi_ssid[ITERATE_KIT_WIFI_SSID_CAPACITY];
   char wifi_password[ITERATE_KIT_WIFI_PASSWORD_CAPACITY];
+  /** All configured Wi-Fi networks (slot 0 mirrors wifi_ssid/wifi_password). */
+  struct iterate_kit_wifi_network wifi_networks[ITERATE_KIT_WIFI_MAX_NETWORKS];
+  /** Number of populated entries in `wifi_networks` (1..ITERATE_KIT_WIFI_MAX_NETWORKS). */
+  uint8_t wifi_network_count;
   char os_base_url[ITERATE_KIT_OS_BASE_URL_CAPACITY];
   char project_id[ITERATE_KIT_PROJECT_ID_CAPACITY];
   char project_api_key[ITERATE_KIT_PROJECT_API_KEY_CAPACITY];
@@ -115,6 +125,21 @@ enum iterate_kit_configuration_error iterate_kit_configuration_decode(
     struct iterate_kit_configuration *configuration,
     const uint8_t *image,
     size_t image_size);
+
+/**
+ * Encodes a validated configuration into one complete ITERKIT1 image (16-byte
+ * header + TLV payload, padded with 0xff to `image_capacity`). Matches
+ * `src/firmware/config-image.ts` byte-for-byte with zero heap allocations.
+ *
+ * All provisioning transports (USB flasher, acoustic provisioning, future
+ * SoftAP/BLE) share this single encoder so flash images are always consistent.
+ * On failure `image` is filled with 0xff and `*encoded_size` (if non-NULL) is 0.
+ */
+enum iterate_kit_configuration_error iterate_kit_configuration_encode(
+    const struct iterate_kit_configuration *configuration,
+    uint8_t *image,
+    size_t image_capacity,
+    size_t *encoded_size);
 
 /** The status-voice field's name for `voice` ("greensleeves", "off", ...). */
 const char *iterate_kit_status_voice_name(enum iterate_kit_status_voice voice);

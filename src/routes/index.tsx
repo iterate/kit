@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
+import { Volume2Icon } from "lucide-react";
 import { z } from "zod";
 import { IterateLogo } from "#/components/iterate-logo.tsx";
 import { KitChrome } from "#/components/kit-chrome.tsx";
@@ -108,6 +109,20 @@ function DevicePicker() {
               A mind is iterate at its own domain: type it, then sign in there and allow the device.
             </FieldDescription>
           </form>
+          <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-sm font-medium">Already running iterate?</p>
+                <p className="text-xs text-muted-foreground">
+                  New house or Wi-Fi? Send a 1.5 s audio burst from your phone — no USB cable.
+                </p>
+              </div>
+              <Button variant="secondary" size="sm" render={<Link to="/sound" />}>
+                <Volume2Icon data-icon="inline-start" />
+                Add Wi-Fi
+              </Button>
+            </div>
+          </div>
         </section>
       </main>
     </KitChrome>

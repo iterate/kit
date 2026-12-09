@@ -1,4 +1,5 @@
 #include "iterate/kit/platforms/i2s_codec.h"
+#include "iterate/kit/platforms/audio_debug.h"
 #include "iterate/kit/platforms/wake_word.h"
 #include "iterate/kit/starvation_ledger.h"
 #include "iterate/kit/capabilities/health.h"
@@ -596,10 +597,24 @@ static void table_amplifier_sound(uint32_t bytes) {
  * duck uplink PCM based on the speaker. Echo maxima accumulate during the
  * shared 1500 ms speaker window because RPC sampling misses short answers.
  */
+static EXT_RAM_BSS_ATTR int16_t last_raw_mic[320];
+static size_t last_raw_mic_count = 0U;
+
+size_t iterate_kit_i2s_codec_copy_raw_mic(int16_t *out, size_t max_samples) {
+  if (out == NULL || max_samples == 0U || channel_facts.capture_shape.diagnostic_slot < 0) {
+    return 0U;
+  }
+  portENTER_CRITICAL(&codec_lock);
+  const size_t n = last_raw_mic_count < max_samples ? last_raw_mic_count : max_samples;
+  if (n > 0U) memcpy(out, last_raw_mic, n * sizeof(int16_t));
+  portEXIT_CRITICAL(&codec_lock);
+  return n;
+}
+
 static enum iterate_kit_status read_channels(void *context, int16_t *samples, size_t count) {
   (void)context;
-  static int32_t words[320 * 6];
-  static int16_t raw[320];
+  EXT_RAM_BSS_ATTR static int32_t words[320 * 6];
+  EXT_RAM_BSS_ATTR static int16_t raw[320];
   const size_t frames = count * channel_facts.capture_shape.ratio;
   const size_t bytes = iterate_kit_pcm_bytes_for_frames(&channel_facts.capture_shape, frames);
   size_t read = 0U;
@@ -612,7 +627,17 @@ static enum iterate_kit_status read_channels(void *context, int16_t *samples, si
           channel_facts.capture_gain, samples, raw, count, &extracted,
           &capture_metrics) != ITERATE_KIT_OK || extracted != count) return ITERATE_KIT_IO_ERROR;
   const bool playing = iterate_kit_i2s_codec_speaker_is_playing();
+  iterate_kit_audio_debug_tap_mic(
+      samples,
+      channel_facts.capture_shape.diagnostic_slot >= 0 ? raw : NULL,
+      count);
   portENTER_CRITICAL(&codec_lock);
+  if (channel_facts.capture_shape.diagnostic_slot >= 0 && count <= 320U) {
+    memcpy(last_raw_mic, raw, count * sizeof(int16_t));
+    last_raw_mic_count = count;
+  } else {
+    last_raw_mic_count = 0U;
+  }
   mic_raw_peak = capture_metrics.diagnostic_peak;
   mic_clean_peak = capture_metrics.processed_peak;
   capture_gain_clipped += capture_metrics.processed_clipped;
@@ -626,7 +651,8 @@ static enum iterate_kit_status read_channels(void *context, int16_t *samples, si
 
 static enum iterate_kit_status write_channels(void *context, const int16_t *samples, size_t count) {
   (void)context;
-  static int32_t words[320 * 6];
+  iterate_kit_audio_debug_tap_spk(samples, count);
+  EXT_RAM_BSS_ATTR static int32_t words[320 * 6];
   static struct iterate_kit_pcm_playback_resampler resampler;
   size_t bytes = 0U;
   if (iterate_kit_pcm_expand_playback_shape(&channel_facts.playback_shape, &resampler,
@@ -730,6 +756,24 @@ void iterate_kit_i2s_codec_reset_echo_peaks(void) {
   portENTER_CRITICAL(&codec_lock);
   echo_raw_peak = 0U;
   echo_clean_peak = 0U;
+  portEXIT_CRITICAL(&codec_lock);
+}
+
+void iterate_kit_i2s_codec_get_capture_tuning(uint8_t *slot, uint8_t *gain) {
+  portENTER_CRITICAL(&codec_lock);
+  if (slot != NULL) *slot = channel_facts.capture_shape.uplink_slot;
+  if (gain != NULL) *gain = channel_facts.capture_gain;
+  portEXIT_CRITICAL(&codec_lock);
+}
+
+void iterate_kit_i2s_codec_set_capture_tuning(uint8_t slot, uint8_t gain) {
+  portENTER_CRITICAL(&codec_lock);
+  if (slot < channel_facts.capture_shape.slots) {
+    channel_facts.capture_shape.uplink_slot = slot;
+  }
+  if (gain >= 1U) {
+    channel_facts.capture_gain = gain;
+  }
   portEXIT_CRITICAL(&codec_lock);
 }
 

@@ -355,8 +355,65 @@ static int64_t wifi_looking_around_since_us;
 #define WIFI_LOOK_AROUND_MAX_US 15000000
 /** Joins in a row that found no network of the name. Read and written on the event task alone. */
 static uint32_t wifi_misses;
+/** Index in configuration->wifi_networks currently targeted. */
+static uint8_t wifi_active_slot;
 /** The name the station joins: the configured one, or the spelling the scan found. */
 static char joined_name[33];
+
+static uint8_t wifi_network_count(const struct iterate_kit_configuration *cfg) {
+  if (cfg == NULL) return 0U;
+  if (cfg->wifi_network_count > 0U &&
+      cfg->wifi_network_count <= ITERATE_KIT_WIFI_MAX_NETWORKS) {
+    return cfg->wifi_network_count;
+  }
+  return cfg->wifi_ssid[0] != '\0' ? 1U : 0U;
+}
+
+static void wifi_network_at(
+    const struct iterate_kit_configuration *cfg,
+    uint8_t index,
+    const char **ssid_out,
+    const char **password_out) {
+  if (cfg->wifi_network_count > 0U && index < cfg->wifi_network_count) {
+    *ssid_out = cfg->wifi_networks[index].ssid;
+    *password_out = cfg->wifi_networks[index].password;
+    return;
+  }
+  *ssid_out = cfg->wifi_ssid;
+  *password_out = cfg->wifi_password;
+}
+
+static esp_err_t apply_wifi_slot(
+    const struct iterate_kit_configuration *cfg,
+    uint8_t slot,
+    const char *override_ssid) {
+  wifi_config_t station;
+  const char *ssid = NULL;
+  const char *password = NULL;
+  wifi_network_at(cfg, slot, &ssid, &password);
+  const char *target_ssid = (override_ssid != NULL && override_ssid[0] != '\0')
+      ? override_ssid
+      : ssid;
+  const size_t ssid_length = strnlen(target_ssid, 32);
+  const size_t password_length = strlen(password);
+  memset(&station, 0, sizeof(station));
+  memcpy(station.sta.ssid, target_ssid, ssid_length);
+  memcpy(station.sta.password, password, password_length);
+  station.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+  station.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+  station.sta.threshold.authmode =
+      password_length == 0U ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+  station.sta.pmf_cfg.capable = true;
+  station.sta.pmf_cfg.required = false;
+  station.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+  const esp_err_t error = esp_wifi_set_config(WIFI_IF_STA, &station);
+  if (error == ESP_OK) {
+    wifi_active_slot = slot;
+    memset(joined_name, 0, sizeof(joined_name));
+    memcpy(joined_name, target_ssid, ssid_length);
+  }
+  return error;
+}
 
 /** `name` without the spaces at its ends, as a start and a length. */
 static const char *without_end_spaces(const char *name, size_t *length) {
@@ -381,12 +438,11 @@ static const char *without_end_spaces(const char *name, size_t *length) {
  */
 static void look_for_the_network_by_another_spelling(
     struct iterate_kit_itx_transport *transport) {
-  static wifi_ap_record_t networks[20];
+  EXT_RAM_BSS_ATTR static wifi_ap_record_t networks[20];
   uint16_t count = sizeof(networks) / sizeof(networks[0]);
-  size_t wanted_length;
-  const char *wanted = without_end_spaces(
-      transport->options.configuration->wifi_ssid, &wanted_length);
-  wifi_config_t station;
+  const struct iterate_kit_configuration *cfg = transport->options.configuration;
+  const uint8_t slot_count = wifi_network_count(cfg);
+  if (slot_count == 0U) return;
   if (esp_wifi_scan_get_ap_records(&count, networks) != ESP_OK) return;
   ESP_LOGW(WIFI_LOG, "2.4 GHz networks in reach: %u", (unsigned)count);
   for (uint16_t index = 0; index < count; index += 1U) {
@@ -397,28 +453,50 @@ static void look_for_the_network_by_another_spelling(
         (unsigned)networks[index].primary,
         (int)networks[index].rssi);
   }
-  /* strongest first, as the scan sorts them */
+  /* Strongest first, as the scan sorts them: match any configured Wi-Fi slot
+   * (exact or trimmed-end-spaces spelling). */
   for (uint16_t index = 0; index < count; index += 1U) {
     const char *seen = (const char *)networks[index].ssid;
     size_t seen_length;
     const char *seen_core = without_end_spaces(seen, &seen_length);
-    if (seen_length == 0U || seen_length != wanted_length ||
-        memcmp(seen_core, wanted, wanted_length) != 0 ||
-        strncmp(seen, joined_name, 32) == 0) {
-      continue;
+    if (seen_length == 0U) continue;
+    for (uint8_t slot = 0U; slot < slot_count; slot += 1U) {
+      const char *wanted_raw = NULL;
+      const char *password = NULL;
+      size_t wanted_length;
+      wifi_network_at(cfg, slot, &wanted_raw, &password);
+      (void)password;
+      const char *wanted = without_end_spaces(wanted_raw, &wanted_length);
+      if (wanted_length == 0U || seen_length != wanted_length ||
+          memcmp(seen_core, wanted, wanted_length) != 0) {
+        continue;
+      }
+      if (slot == wifi_active_slot && strncmp(seen, joined_name, 32) == 0) {
+        continue;
+      }
+      if (apply_wifi_slot(cfg, slot, seen) != ESP_OK) return;
+      wifi_misses = 0U;
+      ESP_LOGW(
+          WIFI_LOG,
+          "switching to configured Wi-Fi slot %u/%u \"%s\"",
+          (unsigned)(slot + 1U),
+          (unsigned)slot_count,
+          joined_name);
+      return;
     }
-    if (esp_wifi_get_config(WIFI_IF_STA, &station) != ESP_OK) return;
-    memset(station.sta.ssid, 0, sizeof(station.sta.ssid));
-    memcpy(station.sta.ssid, seen, strnlen(seen, 32));
-    if (esp_wifi_set_config(WIFI_IF_STA, &station) != ESP_OK) return;
-    memset(joined_name, 0, sizeof(joined_name));
-    memcpy(joined_name, seen, strnlen(seen, 32));
-    wifi_misses = 0U;
-    ESP_LOGW(
-        WIFI_LOG,
-        "joining \"%s\": the configured name but for spaces at its ends",
-        joined_name);
-    return;
+  }
+  /* If none of the configured slots appeared in the scan (e.g. hidden SSID),
+   * cycle to the next configured slot so every slot gets tried. */
+  if (slot_count > 1U) {
+    const uint8_t next_slot = (uint8_t)((wifi_active_slot + 1U) % slot_count);
+    if (apply_wifi_slot(cfg, next_slot, NULL) == ESP_OK) {
+      ESP_LOGW(
+          WIFI_LOG,
+          "no configured network in scan; trying slot %u/%u \"%s\"",
+          (unsigned)(next_slot + 1U),
+          (unsigned)slot_count,
+          joined_name);
+    }
   }
 }
 
@@ -469,11 +547,19 @@ static void wifi_event(
                   ? " (the password was refused)"
                   : "");
       /*
-       * A network that is not found is looked for by scan, at the first miss and every eighth
-       * after it. The join waits for the scan: a join would end it with nothing found.
+       * A network that is not found (or refused auth when fallback slots exist)
+       * triggers a scan to pick the strongest visible configured network.
        */
-      if (disconnected->reason == WIFI_REASON_NO_AP_FOUND &&
-          wifi_misses++ % 8U == 0U &&
+      const uint8_t slot_count = wifi_network_count(transport->options.configuration);
+      const bool should_scan =
+          disconnected->reason == WIFI_REASON_NO_AP_FOUND ||
+          (slot_count > 1U &&
+           (disconnected->reason == WIFI_REASON_AUTH_FAIL ||
+            disconnected->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+            disconnected->reason == WIFI_REASON_HANDSHAKE_TIMEOUT));
+      const uint32_t scan_stride = slot_count > 1U ? 2U : 8U;
+      if (should_scan &&
+          wifi_misses++ % scan_stride == 0U &&
           esp_wifi_scan_start(NULL, false) == ESP_OK) {
         __atomic_store_n(&wifi_looking_around_since_us, esp_timer_get_time(), __ATOMIC_RELEASE);
         atomic_store_u32(&wifi_looking_around, 1U);
@@ -1226,9 +1312,19 @@ enum iterate_kit_status iterate_kit_itx_transport_prepare(
     return ITERATE_KIT_INVALID_ARGUMENT;
   }
   memset(transport, 0, sizeof(*transport));
-  if (!valid_wifi_password(
-          options->configuration->wifi_password)) {
-    return ITERATE_KIT_INVALID_ARGUMENT;
+  {
+    const uint8_t slot_count = wifi_network_count(options->configuration);
+    if (slot_count == 0U) {
+      return ITERATE_KIT_INVALID_ARGUMENT;
+    }
+    for (uint8_t slot = 0U; slot < slot_count; ++slot) {
+      const char *ssid = NULL;
+      const char *password = NULL;
+      wifi_network_at(options->configuration, slot, &ssid, &password);
+      if (ssid == NULL || ssid[0] == '\0' || !valid_wifi_password(password)) {
+        return ITERATE_KIT_INVALID_ARGUMENT;
+      }
+    }
   }
   configuration_error =
       iterate_kit_configuration_build_itx_websocket_url(
@@ -1328,12 +1424,9 @@ enum iterate_kit_status iterate_kit_itx_transport_start(
     struct iterate_kit_itx_transport *transport) {
   wifi_init_config_t wifi_initialization =
       WIFI_INIT_CONFIG_DEFAULT();
-  wifi_config_t wifi_configuration = {0};
   wifi_bandwidth_t actual_bandwidth;
   wifi_ps_type_t actual_power_save;
   esp_err_t error;
-  size_t ssid_length;
-  size_t password_length;
   if (transport == NULL ||
       !transport->initialized ||
       transport->started) {
@@ -1383,45 +1476,15 @@ enum iterate_kit_status iterate_kit_itx_transport_start(
     return ITERATE_KIT_IO_ERROR;
   }
 
-  ssid_length =
-      strlen(transport->options.configuration->wifi_ssid);
-  password_length =
-      strlen(transport->options.configuration->wifi_password);
-  memcpy(
-      wifi_configuration.sta.ssid,
-      transport->options.configuration->wifi_ssid,
-      ssid_length);
-  memset(joined_name, 0, sizeof(joined_name));
-  memcpy(joined_name, transport->options.configuration->wifi_ssid, ssid_length);
   atomic_store_u32(&wifi_looking_around, 0U);
   wifi_misses = 0U;
-  memcpy(
-      wifi_configuration.sta.password,
-      transport->options.configuration->wifi_password,
-      password_length);
-  wifi_configuration.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-  wifi_configuration.sta.sort_method =
-      WIFI_CONNECT_AP_BY_SIGNAL;
-  /*
-   * Scan all channels and select by signal so a provisioned SSID can roam
-   * without a baked-in BSSID/channel. Credentials stay in RAM: persisting the
-   * project-installed secret again through Wi-Fi storage would create a second
-   * lifecycle/revocation surface.
-   */
-  wifi_configuration.sta.threshold.authmode =
-      password_length == 0U
-      ? WIFI_AUTH_OPEN
-      : WIFI_AUTH_WPA2_PSK;
-  wifi_configuration.sta.pmf_cfg.capable = true;
-  wifi_configuration.sta.pmf_cfg.required = false;
-  wifi_configuration.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+  wifi_active_slot = 0U;
   error = esp_wifi_set_storage(WIFI_STORAGE_RAM);
   if (error == ESP_OK) {
     error = esp_wifi_set_mode(WIFI_MODE_STA);
   }
   if (error == ESP_OK) {
-    error = esp_wifi_set_config(
-        WIFI_IF_STA, &wifi_configuration);
+    error = apply_wifi_slot(transport->options.configuration, 0U, NULL);
   }
   if (error != ESP_OK) {
     remember_platform_error(transport, error);

@@ -24,6 +24,7 @@ static const struct {
     [ITERATE_KIT_ANNOUNCEMENT_READY] = {"Ready.", "r eh1 d iy ."},
     [ITERATE_KIT_ANNOUNCEMENT_HELLO] = {"Hello!", "hh ax l ow1 ."},
     [ITERATE_KIT_ANNOUNCEMENT_CALL_ENDED] = {"Call ended.", "k ao1 l eh1 n d ih d ."},
+    [ITERATE_KIT_ANNOUNCEMENT_INCOMING_CALL] = {"Incoming call.", "ih1 n k ah m ih ng k ao1 l ."},
 };
 
 /* A phrase about the connection, as opposed to an answer to a person (Hello, Call ended). */

@@ -8,7 +8,7 @@ dependencies:
       git: https://github.com/iterate/capnweb.git
       path: c
       type: git
-    version: a9e3703f62eb09d21d8b3af3abf666180f4609a7
+    version: c5908a5640b13d6c992fe3f391ce9708696c053f
   espressif/cmake_utilities:
     component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
     dependencies:
